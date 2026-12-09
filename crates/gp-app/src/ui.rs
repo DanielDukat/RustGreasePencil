@@ -2061,11 +2061,11 @@ impl GreasePencilApp {
             .default_height(145.0)
             .min_height(110.0)
             .show(ctx, |ui| {
-                // Playback & Keyframe toolbar
+                // Playback & Keyframe toolbar (wrapped so buttons never clip on narrow windows)
                 let mut want_copy_keys = false;
                 let mut want_paste_keys = false;
                 let mut want_del_keys = false;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(if self.playing { "|| Pause" } else { "> Play" }).clicked() {
                         self.playing = !self.playing;
                         self.last_tick = Instant::now();
@@ -2794,9 +2794,10 @@ impl eframe::App for GreasePencilApp {
         self.handle_global_shortcuts(ctx);
 
         self.show_top_bar(ctx);
+        // Show bottom timeline BEFORE left/right side panels so the Dope Sheet spans the full window width!
+        self.show_timeline_dopesheet(ctx);
         self.show_left_tool_shelf(ctx);
         self.show_right_inspector(ctx);
-        self.show_timeline_dopesheet(ctx);
         self.show_export_window(ctx);
         self.show_credits_window(ctx);
         self.show_about_window(ctx);
