@@ -1,0 +1,16 @@
+RustGreasePencil uses the same GNU General Public License as Blender,
+which describes the rights to distribute or change the code.
+
+As a whole, RustGreasePencil is licensed under the GNU General Public
+License, Version 3 or later (GPL-3.0-or-later). Individual source files
+are licensed under the GNU General Public License, Version 2 or later
+(GPL-2.0-or-later), matching Blender's Grease Pencil v3 source files.
+
+Please read these files for the full license texts:
+  - LICENSE          (GNU General Public License, Version 3)
+  - LICENSE-GPL-2.0  (GNU General Public License, Version 2)
+
+Attribution:
+  Grease Pencil v3 data model, rendering architecture, and modifiers are
+  adapted from Blender (https://www.blender.org), copyright Blender Authors
+  and Blender Foundation, licensed under the GNU General Public License.

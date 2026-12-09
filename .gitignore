@@ -1,0 +1,32 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local Blender upstream reference clone
+/blender/
+
+# Generated animation renders, exports, and media assets
+/examples/
+*.gpencil.json
+*.atlas.json
+*.mp4
+*.webm
+*.mkv
+*.gif
+*.wav
+*.mp3
+*.png
+*.jpg
+*.jpeg
+*.svg
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

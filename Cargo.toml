@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gp-core",
+    "crates/gp-render",
+    "crates/gp-mcp",
+    "crates/gp-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+gp-core = { path = "crates/gp-core" }
+gp-render = { path = "crates/gp-render" }
+gp-mcp = { path = "crates/gp-mcp" }
+
+glam = { version = "0.29", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+earcutr = "0.4"
+png = "0.17"
+gif = "0.13"
+base64 = "0.22"
+bytemuck = { version = "1.21", features = ["derive"] }
+wgpu = "24"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui = "0.31"
+egui-wgpu = "0.31"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "io-util", "io-std", "time"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+clap = { version = "4.5", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rfd = "0.15"
+uuid = { version = "1.11", features = ["v4"] }
