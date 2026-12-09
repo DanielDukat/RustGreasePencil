@@ -9,7 +9,10 @@ use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke as EguiStroke, Ui};
 use glam::{Mat4, Quat, Vec2, Vec3};
-use gp_core::{primitives, CurveType, DrawingPlane, GreasePencil, Stroke, StrokePoint};
+use gp_core::{
+    primitives, CurveType, DrawingPlane, GreasePencil, LayerTransformKey, Stroke, StrokePoint,
+    TransformInterpolation,
+};
 use gp_mcp::SharedStudioState;
 use gp_render::{build_render_scene, GpWgpuRenderer, RenderSceneData, ViewportCamera};
 
@@ -62,10 +65,19 @@ impl SelectTransformMode {
     }
 }
 
+/// Whether Select transforms individual Strokes (frame-by-frame) or the Active Layer (auto-interpolated!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelectTarget {
+    #[default]
+    Layer,
+    Strokes,
+}
+
 /// Interactive brush, primitive, and selection gesture state (GUI-thread only).
 pub struct ViewportInteraction {
     pub tool: ActiveTool,
     pub select_mode: SelectTransformMode,
+    pub select_target: SelectTarget,
     pub brush_radius: f32,
     pub brush_opacity: f32,
     pub brush_hardness: f32,
@@ -74,9 +86,10 @@ pub struct ViewportInteraction {
     pub active_stroke: Option<Stroke>,
     pub drag_start_world: Option<Vec3>,
     pub drag_curr_world: Option<Vec3>,
-    /// Select tool: moving/rotating/scaling selected strokes.
+    /// Select tool: moving/rotating/scaling selected strokes or active layer.
     pub select_transforming: bool,
     pub select_last_world: Option<Vec3>,
+    pub select_layer_baseline: Option<LayerTransformKey>,
     pub select_pivot_local: Vec3,
     pub select_pivot_screen: Option<Pos2>,
     pub select_last_angle: f32,
@@ -94,6 +107,7 @@ impl Default for ViewportInteraction {
         Self {
             tool: ActiveTool::Draw,
             select_mode: SelectTransformMode::Move,
+            select_target: SelectTarget::Layer,
             brush_radius: 0.035,
             brush_opacity: 1.0,
             brush_hardness: 0.98,
@@ -104,6 +118,7 @@ impl Default for ViewportInteraction {
             drag_curr_world: None,
             select_transforming: false,
             select_last_world: None,
+            select_layer_baseline: None,
             select_pivot_local: Vec3::ZERO,
             select_pivot_screen: None,
             select_last_angle: 0.0,
@@ -147,6 +162,7 @@ impl ViewportInteraction {
     pub fn cancel_select_gesture(&mut self) {
         self.select_transforming = false;
         self.select_last_world = None;
+        self.select_layer_baseline = None;
         self.select_pivot_screen = None;
         self.select_accum_label = None;
         self.select_box_start = None;
@@ -712,6 +728,183 @@ fn handle_viewport_input(
             }
         }
         ActiveTool::Select => {
+            // ---- MODE A: LAYER TRANSFORM (Directly moves/rotates/scales active layer with AutoKey interpolation!) ----
+            if interaction.select_target == SelectTarget::Layer {
+                if response.clicked_by(egui::PointerButton::Primary) && !modifiers.alt {
+                    // Clicking a stroke on another visible unlocked layer switches active_layer cleanly!
+                    if let Ok(mut g) = studio.write() {
+                        if let Some((hit_layer, _)) =
+                            hit_test_screen(&g.project.grease_pencil, &camera, frame, local_x, local_y, w, h)
+                        {
+                            g.project.grease_pencil.active_layer = hit_layer;
+                            g.notify_changed(None);
+                        }
+                    }
+                } else if response.drag_started_by(egui::PointerButton::Primary) && !modifiers.alt {
+                    interaction.hud_notice = None;
+                    if let Ok(mut g) = studio.write() {
+                        if let Some((hit_layer, _)) =
+                            hit_test_screen(&g.project.grease_pencil, &camera, frame, local_x, local_y, w, h)
+                        {
+                            g.project.grease_pencil.active_layer = hit_layer;
+                        }
+                        let active_l = g.project.grease_pencil.active_layer.clone();
+                        let locked = g.project.grease_pencil.layer(&active_l).map(|l| l.locked).unwrap_or(false);
+                        if locked {
+                            interaction.hud_notice = Some(format!(
+                                "Layer '{active_l}' is LOCKED — unlock it in the Layers panel to transform"
+                            ));
+                            return;
+                        }
+                        let (base_t, base_r, base_s, interp) = g
+                            .project
+                            .grease_pencil
+                            .layer(&active_l)
+                            .map(|l| {
+                                let (t, r, s) = l.transform_at(frame);
+                                let ip = l
+                                    .transform_keys
+                                    .get(&frame)
+                                    .map(|k| k.interpolation)
+                                    .or_else(|| l.transform_keys.range(..=frame).next_back().map(|(_, k)| k.interpolation))
+                                    .unwrap_or(TransformInterpolation::Smooth);
+                                (t, r, s, ip)
+                            })
+                            .unwrap_or(([0.0; 3], [0.0; 3], [1.0; 3], TransformInterpolation::Smooth));
+
+                        let ctx_l = active_layer_context(&g.project.grease_pencil, frame);
+                        let start_w = camera.unproject_to_plane(local_x, local_y, w, h, plane, ctx_l.origin);
+                        let pivot_world = ctx_l.origin;
+                        let pivot_screen = camera
+                            .project_point(pivot_world, w, h)
+                            .map(|(sp, _, _)| Pos2::new(rect.min.x + sp.x, rect.min.y + sp.y));
+
+                        g.push_undo(format!("{} layer '{}'", interaction.select_mode.label(), active_l));
+                        interaction.select_transforming = true;
+                        interaction.select_last_world = start_w;
+                        interaction.select_layer_baseline = Some(LayerTransformKey {
+                            translation: base_t,
+                            rotation: base_r,
+                            scale: base_s,
+                            interpolation: interp,
+                        });
+                        interaction.select_pivot_screen = pivot_screen;
+                        if let Some(ps) = pivot_screen {
+                            let d = pos - ps;
+                            interaction.select_last_angle = d.y.atan2(d.x);
+                            interaction.select_last_dist = d.length().max(12.0);
+                        }
+                    }
+                } else if response.dragged_by(egui::PointerButton::Primary) && !modifiers.alt {
+                    if interaction.select_transforming {
+                        if let Ok(mut g) = studio.write() {
+                            let active_l = g.project.grease_pencil.active_layer.clone();
+                            let f_start = g.project.timeline.frame_start;
+                            let (mut loc, mut rot_v, mut scl, interp) = g
+                                .project
+                                .grease_pencil
+                                .layer(&active_l)
+                                .map(|l| {
+                                    let (t, r, s) = l.transform_at(frame);
+                                    let ip = l
+                                        .transform_keys
+                                        .get(&frame)
+                                        .map(|k| k.interpolation)
+                                        .or_else(|| l.transform_keys.range(..=frame).next_back().map(|(_, k)| k.interpolation))
+                                        .unwrap_or(TransformInterpolation::Smooth);
+                                    (t, r, s, ip)
+                                })
+                                .unwrap_or(([0.0; 3], [0.0; 3], [1.0; 3], TransformInterpolation::Smooth));
+
+                            let mut changed_xf = false;
+                            match interaction.select_mode {
+                                SelectTransformMode::Move => {
+                                    if let (Some(curr_w), Some(last_w)) = (world_pt, interaction.select_last_world) {
+                                        let delta = curr_w - last_w;
+                                        if delta.length_squared() > 1e-10 {
+                                            loc[0] += delta.x;
+                                            loc[1] += delta.y;
+                                            loc[2] += delta.z;
+                                            interaction.select_last_world = Some(curr_w);
+                                            changed_xf = true;
+                                        }
+                                    }
+                                }
+                                SelectTransformMode::Rotate => {
+                                    if let Some(ps) = interaction.select_pivot_screen {
+                                        let d = pos - ps;
+                                        if d.length() > 6.0 {
+                                            let ang = d.y.atan2(d.x);
+                                            let mut delta_ang = ang - interaction.select_last_angle;
+                                            if delta_ang > std::f32::consts::PI {
+                                                delta_ang -= std::f32::consts::TAU;
+                                            } else if delta_ang < -std::f32::consts::PI {
+                                                delta_ang += std::f32::consts::TAU;
+                                            }
+                                            if delta_ang.abs() > 1e-5 {
+                                                rot_v[1] += delta_ang;
+                                                interaction.select_last_angle = ang;
+                                                changed_xf = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                SelectTransformMode::Scale => {
+                                    if let Some(ps) = interaction.select_pivot_screen {
+                                        let dist = (pos - ps).length().max(10.0);
+                                        let ratio = (dist / interaction.select_last_dist.max(10.0)).clamp(0.5, 2.0);
+                                        if (ratio - 1.0).abs() > 1e-4 {
+                                            scl[0] = (scl[0] * ratio).clamp(0.05, 20.0);
+                                            scl[1] = (scl[1] * ratio).clamp(0.05, 20.0);
+                                            scl[2] = (scl[2] * ratio).clamp(0.05, 20.0);
+                                            interaction.select_last_dist = dist;
+                                            changed_xf = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if changed_xf {
+                                let new_key = LayerTransformKey {
+                                    translation: loc,
+                                    rotation: rot_v,
+                                    scale: scl,
+                                    interpolation: interp,
+                                };
+                                let has_keys = g
+                                    .project
+                                    .grease_pencil
+                                    .layer(&active_l)
+                                    .map(|l| !l.transform_keys.is_empty())
+                                    .unwrap_or(false);
+                                if auto_key || has_keys {
+                                    let base = interaction.select_layer_baseline.unwrap_or_default();
+                                    let _ = g
+                                        .project
+                                        .grease_pencil
+                                        .insert_layer_transform_key_with_baseline(
+                                            &active_l,
+                                            frame,
+                                            f_start,
+                                            base,
+                                            new_key,
+                                        );
+                                } else if let Ok(l) = g.project.grease_pencil.layer_mut(&active_l) {
+                                    l.translation = loc;
+                                    l.rotation = rot_v;
+                                    l.scale = scl;
+                                }
+                                g.notify_changed(None);
+                            }
+                        }
+                    }
+                } else if response.drag_stopped_by(egui::PointerButton::Primary) {
+                    interaction.cancel_select_gesture();
+                }
+                return;
+            }
+
+            // ---- MODE B: INDIVIDUAL STROKES SELECT / MOVE / ROTATE / SCALE ----
             if response.clicked_by(egui::PointerButton::Primary) && !modifiers.alt {
                 interaction.hud_notice = None;
                 if let Ok(mut g) = studio.write() {
@@ -1153,7 +1346,11 @@ fn draw_viewport_hud(
 
     // 3. Top-left Blender-style HUD badge with high-contrast translucent pill
     let mode_suffix = if interaction.tool == ActiveTool::Select {
-        format!(" [{}]", interaction.select_mode.label())
+        let tgt = match interaction.select_target {
+            SelectTarget::Layer => "Layer",
+            SelectTarget::Strokes => "Strokes",
+        };
+        format!(" [{}: {}]", tgt, interaction.select_mode.label())
     } else {
         String::new()
     };

@@ -204,5 +204,15 @@ mod tests {
         let json = serde_json::to_string(&gp).unwrap();
         let decoded: GreasePencil = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.layer("Fills").unwrap().transform_keys.len(), 2);
+
+        // Verify stroke sequence interpolation between keyframes
+        gp.duplicate_frame("Fills", 1, 11, false).unwrap();
+        if let Ok(d) = gp.drawing_for_edit("Fills", 11, false) {
+            d.strokes[0].transform(glam::Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)));
+        }
+        let created = gp.interpolate_drawing_sequence("Fills", 6, false).unwrap();
+        assert_eq!(created, 9);
+        let mid_idx = gp.layer("Fills").unwrap().drawing_index_at(6).unwrap();
+        assert!((gp.drawings[mid_idx].strokes[0].points[0].position[0] - 5.0).abs() < 1e-4);
     }
 }

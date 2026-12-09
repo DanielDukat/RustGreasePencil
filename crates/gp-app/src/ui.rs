@@ -22,7 +22,8 @@ use gp_render::{
 };
 
 use crate::viewport::{
-    selected_strokes_centroid, show_viewport, ActiveTool, SelectTransformMode, ViewportInteraction,
+    selected_strokes_centroid, show_viewport, ActiveTool, SelectTarget, SelectTransformMode,
+    ViewportInteraction,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,187 +147,234 @@ impl GreasePencilApp {
         if ctx.wants_keyboard_input() {
             return;
         }
-        ctx.input(|i| {
-            if i.key_pressed(egui::Key::Space) {
-                self.playing = !self.playing;
-                self.last_tick = Instant::now();
-            }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
-                if let Ok(mut g) = self.studio.write() {
-                    let mut proj = g.project.clone();
-                    if let Some(lbl) = g.history.undo(&mut proj) {
-                        g.project = proj;
-                        self.status_message = format!("Undo: {lbl}");
-                    }
-                }
-            }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
-                if let Ok(mut g) = self.studio.write() {
-                    let mut proj = g.project.clone();
-                    if let Some(lbl) = g.history.redo(&mut proj) {
-                        g.project = proj;
-                        self.status_message = format!("Redo: {lbl}");
-                    }
-                }
-            }
-            if i.key_pressed(egui::Key::ArrowRight) {
-                if let Ok(mut g) = self.studio.write() {
-                    let end = g.project.timeline.frame_end;
-                    g.project.timeline.current_frame = (g.project.timeline.current_frame + 1).min(end);
-                }
-            }
-            if i.key_pressed(egui::Key::ArrowLeft) {
-                if let Ok(mut g) = self.studio.write() {
-                    let start = g.project.timeline.frame_start;
-                    g.project.timeline.current_frame = (g.project.timeline.current_frame - 1).max(start);
-                }
-            }
-            if i.key_pressed(egui::Key::Num1) {
-                if let Ok(mut g) = self.studio.write() {
-                    g.camera = ViewportCamera::front();
-                }
-            }
-            if i.key_pressed(egui::Key::Num3) {
-                if let Ok(mut g) = self.studio.write() {
-                    g.camera = ViewportCamera::right();
-                }
-            }
-            if i.key_pressed(egui::Key::Num7) {
-                if let Ok(mut g) = self.studio.write() {
-                    g.camera = ViewportCamera::top();
-                }
-            }
-            if i.key_pressed(egui::Key::Num5) {
-                if let Ok(mut g) = self.studio.write() {
-                    g.camera.orthographic = !g.camera.orthographic;
-                }
-            }
-            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::I) {
-                if let Ok(mut g) = self.studio.write() {
-                    let layer_name = g.project.grease_pencil.active_layer.clone();
-                    let frame = g.project.timeline.current_frame;
-                    if let Ok(l) = g.project.grease_pencil.layer(&layer_name) {
-                        let (t, r, s) = l.transform_at(frame);
-                        let interp = l
-                            .transform_keys
-                            .get(&frame)
-                            .map(|k| k.interpolation)
-                            .unwrap_or(TransformInterpolation::Smooth);
-                        g.push_undo(format!("Key transform {layer_name}@{frame}"));
-                        let _ = g.project.grease_pencil.insert_layer_transform_key(
-                            &layer_name,
-                            frame,
-                            LayerTransformKey {
-                                translation: t,
-                                rotation: r,
-                                scale: s,
-                                interpolation: interp,
-                            },
-                        );
-                        self.status_message = format!("Keyed transform on '{layer_name}' at frame {frame} (I)");
-                        g.notify_changed(None);
-                    }
-                }
-            }
-            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::G) {
-                self.interaction.tool = ActiveTool::Select;
-                self.interaction.select_mode = SelectTransformMode::Move;
-                self.status_message = "Select Mode: Move (G)".into();
-            }
-            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::R) {
-                self.interaction.tool = ActiveTool::Select;
-                self.interaction.select_mode = SelectTransformMode::Rotate;
-                self.status_message = "Select Mode: Rotate (R) — drag around selection".into();
-            }
-            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::S) {
-                self.interaction.tool = ActiveTool::Select;
-                self.interaction.select_mode = SelectTransformMode::Scale;
-                self.status_message = "Select Mode: Scale (S) — drag in/out from selection".into();
-            }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::A) {
-                if let Ok(mut g) = self.studio.write() {
-                    let layer = g.project.grease_pencil.active_layer.clone();
-                    let frame = g.project.timeline.current_frame;
-                    if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
-                        for s in &mut drawing.strokes {
-                            s.selected = true;
-                        }
-                        self.status_message = format!("Selected {} stroke(s) on '{layer}'", drawing.strokes.len());
-                        g.notify_changed(None);
-                    }
-                }
-            }
-            if i.key_pressed(egui::Key::Escape) {
-                if let Ok(mut g) = self.studio.write() {
-                    let layer = g.project.grease_pencil.active_layer.clone();
-                    let frame = g.project.timeline.current_frame;
-                    if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
-                        for s in &mut drawing.strokes {
-                            s.selected = false;
-                        }
-                        g.notify_changed(None);
-                    }
-                }
-            }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::D) {
-                if let Ok(mut g) = self.studio.write() {
-                    let layer = g.project.grease_pencil.active_layer.clone();
-                    let frame = g.project.timeline.current_frame;
-                    let has_sel = g
-                        .project
-                        .grease_pencil
-                        .layer(&layer)
-                        .ok()
-                        .and_then(|l| l.drawing_index_at(frame))
-                        .and_then(|di| g.project.grease_pencil.drawings.get(di))
-                        .map(|d| d.strokes.iter().any(|s| s.selected))
-                        .unwrap_or(false);
-                    if has_sel {
-                        g.push_undo("Duplicate selected strokes");
-                        if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
-                            let mut dupes = Vec::new();
-                            let offset = glam::Mat4::from_translation(Vec3::new(0.18, 0.0, 0.18));
-                            for s in &mut drawing.strokes {
-                                if s.selected {
-                                    s.selected = false;
-                                    let mut copy = s.clone();
-                                    copy.selected = true;
-                                    copy.transform(offset);
-                                    dupes.push(copy);
-                                }
-                            }
-                            let n = dupes.len();
-                            drawing.strokes.extend(dupes);
-                            self.status_message = format!("Duplicated {n} stroke(s)");
-                        }
-                        g.notify_changed(None);
-                    }
-                }
-            }
-            if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
-                if let Ok(mut g) = self.studio.write() {
-                    let layer = g.project.grease_pencil.active_layer.clone();
-                    let frame = g.project.timeline.current_frame;
-                    let sel_cnt = g
-                        .project
-                        .grease_pencil
-                        .layer(&layer)
-                        .ok()
-                        .and_then(|l| l.drawing_index_at(frame))
-                        .and_then(|di| g.project.grease_pencil.drawings.get(di))
-                        .map(|d| d.strokes.iter().filter(|s| s.selected).count())
-                        .unwrap_or(0);
-                    if sel_cnt > 0 {
-                        g.push_undo("Delete selected strokes");
-                        if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
-                            drawing.strokes.retain(|s| !s.selected);
-                            self.status_message = format!("Deleted {sel_cnt} selected stroke(s)");
-                        }
-                        g.notify_changed(None);
-                    }
-                }
-            }
+        // IMPORTANT: Read input flags ONLY inside `ctx.input(...)` and run mutations AFTER it returns,
+        // because `studio.notify_changed()` calls `ctx.request_repaint()` which would re-enter egui's RwLock!
+        let (
+            space,
+            undo,
+            redo,
+            right,
+            left,
+            num1,
+            num3,
+            num7,
+            num5,
+            key_i,
+            key_g,
+            key_r,
+            key_s,
+            sel_all,
+            esc,
+            dup,
+            del,
+        ) = ctx.input(|i| {
+            let no_mod = !i.modifiers.ctrl && !i.modifiers.alt;
+            (
+                i.key_pressed(egui::Key::Space),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::Z),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::Y),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::Num1),
+                i.key_pressed(egui::Key::Num3),
+                i.key_pressed(egui::Key::Num7),
+                i.key_pressed(egui::Key::Num5),
+                no_mod && i.key_pressed(egui::Key::I),
+                no_mod && i.key_pressed(egui::Key::G),
+                no_mod && i.key_pressed(egui::Key::R),
+                no_mod && i.key_pressed(egui::Key::S),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::Escape),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::D),
+                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+            )
         });
+
+        if space {
+            self.playing = !self.playing;
+            self.last_tick = Instant::now();
+        }
+        if undo {
+            if let Ok(mut g) = self.studio.write() {
+                let mut proj = g.project.clone();
+                if let Some(lbl) = g.history.undo(&mut proj) {
+                    g.project = proj;
+                    self.status_message = format!("Undo: {lbl}");
+                    g.notify_changed(None);
+                }
+            }
+        }
+        if redo {
+            if let Ok(mut g) = self.studio.write() {
+                let mut proj = g.project.clone();
+                if let Some(lbl) = g.history.redo(&mut proj) {
+                    g.project = proj;
+                    self.status_message = format!("Redo: {lbl}");
+                    g.notify_changed(None);
+                }
+            }
+        }
+        if right {
+            if let Ok(mut g) = self.studio.write() {
+                let end = g.project.timeline.frame_end;
+                g.project.timeline.current_frame = (g.project.timeline.current_frame + 1).min(end);
+            }
+        }
+        if left {
+            if let Ok(mut g) = self.studio.write() {
+                let start = g.project.timeline.frame_start;
+                g.project.timeline.current_frame = (g.project.timeline.current_frame - 1).max(start);
+            }
+        }
+        if num1 {
+            if let Ok(mut g) = self.studio.write() {
+                g.camera = ViewportCamera::front();
+            }
+        }
+        if num3 {
+            if let Ok(mut g) = self.studio.write() {
+                g.camera = ViewportCamera::right();
+            }
+        }
+        if num7 {
+            if let Ok(mut g) = self.studio.write() {
+                g.camera = ViewportCamera::top();
+            }
+        }
+        if num5 {
+            if let Ok(mut g) = self.studio.write() {
+                g.camera.orthographic = !g.camera.orthographic;
+            }
+        }
+        if key_i {
+            if let Ok(mut g) = self.studio.write() {
+                let layer_name = g.project.grease_pencil.active_layer.clone();
+                let frame = g.project.timeline.current_frame;
+                let f_start = g.project.timeline.frame_start;
+                if let Ok(l) = g.project.grease_pencil.layer(&layer_name) {
+                    let (t, r, s) = l.transform_at(frame);
+                    let interp = l
+                        .transform_keys
+                        .get(&frame)
+                        .map(|k| k.interpolation)
+                        .unwrap_or(TransformInterpolation::Smooth);
+                    let key = LayerTransformKey {
+                        translation: t,
+                        rotation: r,
+                        scale: s,
+                        interpolation: interp,
+                    };
+                    g.push_undo(format!("Key transform {layer_name}@{frame}"));
+                    let _ = g.project.grease_pencil.insert_layer_transform_key_with_baseline(
+                        &layer_name,
+                        frame,
+                        f_start,
+                        LayerTransformKey::default(),
+                        key,
+                    );
+                    self.status_message = format!("Keyed transform on '{layer_name}' at frame {frame} (I)");
+                    g.notify_changed(None);
+                }
+            }
+        }
+        if key_g {
+            self.interaction.tool = ActiveTool::Select;
+            self.interaction.select_mode = SelectTransformMode::Move;
+            self.status_message = "Select Mode: Move (G)".into();
+        }
+        if key_r {
+            self.interaction.tool = ActiveTool::Select;
+            self.interaction.select_mode = SelectTransformMode::Rotate;
+            self.status_message = "Select Mode: Rotate (R)".into();
+        }
+        if key_s {
+            self.interaction.tool = ActiveTool::Select;
+            self.interaction.select_mode = SelectTransformMode::Scale;
+            self.status_message = "Select Mode: Scale (S)".into();
+        }
+        if sel_all {
+            if let Ok(mut g) = self.studio.write() {
+                let layer = g.project.grease_pencil.active_layer.clone();
+                let frame = g.project.timeline.current_frame;
+                if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
+                    for s in &mut drawing.strokes {
+                        s.selected = true;
+                    }
+                    self.status_message = format!("Selected {} stroke(s) on '{layer}'", drawing.strokes.len());
+                    g.notify_changed(None);
+                }
+            }
+        }
+        if esc {
+            if let Ok(mut g) = self.studio.write() {
+                let layer = g.project.grease_pencil.active_layer.clone();
+                let frame = g.project.timeline.current_frame;
+                if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
+                    for s in &mut drawing.strokes {
+                        s.selected = false;
+                    }
+                    g.notify_changed(None);
+                }
+            }
+        }
+        if dup {
+            if let Ok(mut g) = self.studio.write() {
+                let layer = g.project.grease_pencil.active_layer.clone();
+                let frame = g.project.timeline.current_frame;
+                let has_sel = g
+                    .project
+                    .grease_pencil
+                    .layer(&layer)
+                    .ok()
+                    .and_then(|l| l.drawing_index_at(frame))
+                    .and_then(|di| g.project.grease_pencil.drawings.get(di))
+                    .map(|d| d.strokes.iter().any(|s| s.selected))
+                    .unwrap_or(false);
+                if has_sel {
+                    g.push_undo("Duplicate selected strokes");
+                    if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
+                        let mut dupes = Vec::new();
+                        let offset = glam::Mat4::from_translation(Vec3::new(0.18, 0.0, 0.18));
+                        for s in &mut drawing.strokes {
+                            if s.selected {
+                                s.selected = false;
+                                let mut copy = s.clone();
+                                copy.selected = true;
+                                copy.transform(offset);
+                                dupes.push(copy);
+                            }
+                        }
+                        let n = dupes.len();
+                        drawing.strokes.extend(dupes);
+                        self.status_message = format!("Duplicated {n} stroke(s)");
+                    }
+                    g.notify_changed(None);
+                }
+            }
+        }
+        if del {
+            if let Ok(mut g) = self.studio.write() {
+                let layer = g.project.grease_pencil.active_layer.clone();
+                let frame = g.project.timeline.current_frame;
+                let sel_cnt = g
+                    .project
+                    .grease_pencil
+                    .layer(&layer)
+                    .ok()
+                    .and_then(|l| l.drawing_index_at(frame))
+                    .and_then(|di| g.project.grease_pencil.drawings.get(di))
+                    .map(|d| d.strokes.iter().filter(|s| s.selected).count())
+                    .unwrap_or(0);
+                if sel_cnt > 0 {
+                    g.push_undo("Delete selected strokes");
+                    if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
+                        drawing.strokes.retain(|s| !s.selected);
+                        self.status_message = format!("Deleted {sel_cnt} selected stroke(s)");
+                    }
+                    g.notify_changed(None);
+                }
+            }
+        }
     }
 
     fn show_top_bar(&mut self, ctx: &egui::Context) {
@@ -603,13 +651,24 @@ impl GreasePencilApp {
                     ui.label("Eraser Radius");
                     ui.add(egui::Slider::new(&mut self.interaction.eraser_radius, 0.03..=0.6));
                 } else if self.interaction.tool == ActiveTool::Select {
+                    ui.label(RichText::new("Transform Target").small().strong());
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.interaction.select_target, SelectTarget::Layer, "Layer (Tweens)")
+                            .on_hover_text("Move/Rotate/Scale the entire active layer — AutoKey smoothly interpolates across frames!");
+                        ui.selectable_value(&mut self.interaction.select_target, SelectTarget::Strokes, "Strokes")
+                            .on_hover_text("Select & edit individual strokes (use Tween Keys to interpolate between keyframes)");
+                    });
                     ui.label(RichText::new("Transform Mode").small().strong());
                     ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.interaction.select_mode, SelectTransformMode::Move, "Move (G)");
                         ui.selectable_value(&mut self.interaction.select_mode, SelectTransformMode::Rotate, "Rot (R)");
                         ui.selectable_value(&mut self.interaction.select_mode, SelectTransformMode::Scale, "Scale (S)");
                     });
-                    ui.weak("Click: select stroke/fill\nDrag: Move / Rotate / Scale\nDrag empty: box select\nI: key layer transform");
+                    if self.interaction.select_target == SelectTarget::Layer {
+                        ui.weak("Drag anywhere to Move/Rotate/Scale active layer.\nWith AutoKey ON, moving on a new frame auto-interpolates from Frame 1!");
+                    } else {
+                        ui.weak("Click: select stroke/fill\nDrag: Move / Rotate / Scale\nDrag empty: box select");
+                    }
                     ui.add_space(4.0);
                     let (sel_count, active_layer, layer_names, active_mat_name) = {
                         let g = self.studio.read().unwrap();
@@ -1085,12 +1144,14 @@ impl GreasePencilApp {
             });
 
             let cur_f = g.project.timeline.current_frame;
+            let f_start = g.project.timeline.frame_start;
             let auto_key = g.project.grease_pencil.auto_keyframe;
             if let Ok(l) = g.project.grease_pencil.layer_mut(&active_now) {
                 let key_count = l.keyframe_numbers().len();
                 let xform_key_count = l.transform_keys.len();
                 let has_key_here = l.transform_keys.contains_key(&cur_f);
-                let (mut loc, mut rot, mut scl) = l.transform_at(cur_f);
+                let (orig_loc, orig_rot, orig_scl) = l.transform_at(cur_f);
+                let (mut loc, mut rot, mut scl) = (orig_loc, orig_rot, orig_scl);
                 let mut interp = l
                     .transform_keys
                     .get(&cur_f)
@@ -1221,11 +1282,24 @@ impl GreasePencilApp {
                 });
 
                 if xform_edited {
+                    let had_keys = !l.transform_keys.is_empty();
                     l.translation = loc;
                     l.rotation = rot;
                     l.scale = scl;
-                    // Auto-key transform if AutoKey is enabled or this layer already uses transform keyframes!
-                    if auto_key || !l.transform_keys.is_empty() {
+                    // Auto-key transform: if this is the very first keyframe and we're past frame_start,
+                    // automatically seed frame_start with the original resting pose so it interpolates immediately!
+                    if auto_key || had_keys {
+                        if !had_keys && cur_f != f_start {
+                            l.transform_keys.insert(
+                                f_start,
+                                LayerTransformKey {
+                                    translation: orig_loc,
+                                    rotation: orig_rot,
+                                    scale: orig_scl,
+                                    interpolation: interp,
+                                },
+                            );
+                        }
                         l.transform_keys.insert(
                             cur_f,
                             LayerTransformKey {
@@ -1744,6 +1818,7 @@ impl GreasePencilApp {
                         let _ = g.project.grease_pencil.remove_frame(&active, cur);
                     }
                     if ui.button("◆ Key Xform (I)").on_hover_text("Insert interpolated Layer Transform keyframe at current frame").clicked() {
+                        let f_start = g.project.timeline.frame_start;
                         if let Ok(l) = g.project.grease_pencil.layer(&active) {
                             let (t, r, s) = l.transform_at(cur);
                             let interp = l
@@ -1752,9 +1827,11 @@ impl GreasePencilApp {
                                 .map(|k| k.interpolation)
                                 .unwrap_or(TransformInterpolation::Smooth);
                             g.push_undo(format!("Key transform {active}@{cur}"));
-                            let _ = g.project.grease_pencil.insert_layer_transform_key(
+                            let _ = g.project.grease_pencil.insert_layer_transform_key_with_baseline(
                                 &active,
                                 cur,
+                                f_start,
+                                LayerTransformKey::default(),
                                 LayerTransformKey {
                                     translation: t,
                                     rotation: r,
@@ -1764,6 +1841,21 @@ impl GreasePencilApp {
                             );
                             self.status_message = format!("Keyed transform on '{active}' at frame {cur}");
                             g.notify_changed(None);
+                        }
+                    }
+                    if ui.button("Tween Keys").on_hover_text("Interpolate strokes smoothly between surrounding drawing keyframes on active layer").clicked() {
+                        g.push_undo(format!("Tween strokes on {active}"));
+                        match g.project.grease_pencil.interpolate_drawing_sequence(&active, cur, true) {
+                            Ok(n) if n > 0 => {
+                                self.status_message = format!("Interpolated {n} breakdown frame(s) on '{active}'");
+                                g.notify_changed(None);
+                            }
+                            Ok(_) => {
+                                self.status_message = "Need 2 drawing keyframes separated by at least 1 frame to tween".into();
+                            }
+                            Err(e) => {
+                                self.status_message = format!("Tween error: {e}");
+                            }
                         }
                     }
 

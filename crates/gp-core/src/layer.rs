@@ -200,7 +200,16 @@ impl Layer {
     fn trs_to_mat4(translation: [f32; 3], rotation: [f32; 3], scale: [f32; 3]) -> Mat4 {
         let t = Vec3::from_array(translation);
         let r = Quat::from_euler(EulerRot::XYZ, rotation[0], rotation[1], rotation[2]);
-        let s = Vec3::from_array(scale);
+        let safe = |v: f32| {
+            if !v.is_finite() {
+                1.0
+            } else if v.abs() < 0.001 {
+                if v < 0.0 { -0.001 } else { 0.001 }
+            } else {
+                v
+            }
+        };
+        let s = Vec3::new(safe(scale[0]), safe(scale[1]), safe(scale[2]));
         Mat4::from_scale_rotation_translation(s, r, t)
     }
 

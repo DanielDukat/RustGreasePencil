@@ -361,6 +361,94 @@ impl GreasePencil {
         Ok(())
     }
 
+    /// Insert a layer transform keyframe, automatically seeding a baseline keyframe at
+    /// `baseline_frame` (e.g. `frame_start`) if this is the layer's very first transform key
+    /// and `frame_number != baseline_frame`. That way AutoKey interpolates immediately!
+    pub fn insert_layer_transform_key_with_baseline(
+        &mut self,
+        layer_name: &str,
+        frame_number: i32,
+        baseline_frame: i32,
+        baseline_key: LayerTransformKey,
+        new_key: LayerTransformKey,
+    ) -> GpResult<()> {
+        if self.layer(layer_name)?.locked {
+            return Err(GpError::LayerLocked(layer_name.to_string()));
+        }
+        let layer = self.layer_mut(layer_name)?;
+        if layer.transform_keys.is_empty() && frame_number != baseline_frame {
+            layer.transform_keys.insert(baseline_frame, baseline_key);
+        }
+        layer.translation = new_key.translation;
+        layer.rotation = new_key.rotation;
+        layer.scale = new_key.scale;
+        layer.transform_keys.insert(frame_number, new_key);
+        Ok(())
+    }
+
+    /// Interpolate (tween) strokes across all frames between two surrounding drawing keyframes
+    /// on `layer_name` around `current_frame` (like Blender's `Grease Pencil -> Interpolate Sequence`).
+    /// Returns the number of interpolated breakdown keyframes created.
+    pub fn interpolate_drawing_sequence(
+        &mut self,
+        layer_name: &str,
+        current_frame: i32,
+        smooth: bool,
+    ) -> GpResult<usize> {
+        if self.layer(layer_name)?.locked {
+            return Err(GpError::LayerLocked(layer_name.to_string()));
+        }
+        let keys: Vec<(i32, usize)> = self
+            .layer(layer_name)?
+            .frames
+            .iter()
+            .filter_map(|(&f, fr)| usize::try_from(fr.drawing_index).ok().map(|di| (f, di)))
+            .collect();
+        if keys.len() < 2 {
+            return Ok(0);
+        }
+
+        // Choose pair (f0, d0) -> (f1, d1) bracketing current_frame (or ending at current_frame)
+        let pair = keys
+            .windows(2)
+            .find(|w| current_frame >= w[0].0 && current_frame <= w[1].0)
+            .or_else(|| keys.windows(2).last());
+        let Some(&[(f0, d0), (f1, d1)]) = pair else {
+            return Ok(0);
+        };
+        if f1 - f0 <= 1 {
+            return Ok(0);
+        }
+
+        let src_a = self.drawings[d0].clone();
+        let src_b = self.drawings[d1].clone();
+        let pair_count = src_a.strokes.len().min(src_b.strokes.len());
+        if pair_count == 0 {
+            return Ok(0);
+        }
+
+        let mut created = 0usize;
+        for f in (f0 + 1)..f1 {
+            let raw_t = (f - f0) as f32 / (f1 - f0) as f32;
+            let t = if smooth {
+                raw_t * raw_t * (3.0 - 2.0 * raw_t)
+            } else {
+                raw_t
+            };
+            let mut strokes = Vec::with_capacity(pair_count);
+            for si in 0..pair_count {
+                strokes.push(interpolate_stroke(&src_a.strokes[si], &src_b.strokes[si], t));
+            }
+            let d_idx = self.drawings.len();
+            self.drawings.push(Drawing { strokes });
+            let mut fr = GreasePencilFrame::new(d_idx);
+            fr.keyframe_type = KeyframeType::Breakdown;
+            self.layer_mut(layer_name)?.frames.insert(f, fr);
+            created += 1;
+        }
+        Ok(created)
+    }
+
     /// Delete a layer transform keyframe at `frame_number`. Returns `true` if one existed.
     pub fn remove_layer_transform_key(
         &mut self,
@@ -758,4 +846,75 @@ impl UndoHistory {
     pub fn redo_len(&self) -> usize {
         self.redo_stack.len()
     }
+}
+
+fn sample_stroke_point_at(pts: &[crate::stroke::StrokePoint], u: f32) -> crate::stroke::StrokePoint {
+    if pts.len() == 1 {
+        return pts[0].clone();
+    }
+    let scaled = u.clamp(0.0, 1.0) * (pts.len() - 1) as f32;
+    let i0 = (scaled.floor() as usize).min(pts.len() - 1);
+    let i1 = (i0 + 1).min(pts.len() - 1);
+    let f = scaled - i0 as f32;
+    let a = &pts[i0];
+    let b = &pts[i1];
+    let lerp = |x: f32, y: f32| x + (y - x) * f;
+    crate::stroke::StrokePoint {
+        position: [
+            lerp(a.position[0], b.position[0]),
+            lerp(a.position[1], b.position[1]),
+            lerp(a.position[2], b.position[2]),
+        ],
+        radius: lerp(a.radius, b.radius),
+        opacity: lerp(a.opacity, b.opacity),
+        vertex_color: [
+            lerp(a.vertex_color[0], b.vertex_color[0]),
+            lerp(a.vertex_color[1], b.vertex_color[1]),
+            lerp(a.vertex_color[2], b.vertex_color[2]),
+            lerp(a.vertex_color[3], b.vertex_color[3]),
+        ],
+        rotation: lerp(a.rotation, b.rotation),
+        delta_time: lerp(a.delta_time, b.delta_time),
+    }
+}
+
+fn interpolate_stroke(a: &Stroke, b: &Stroke, t: f32) -> Stroke {
+    let mut out = a.clone();
+    out.selected = false;
+    if a.points.is_empty() || b.points.is_empty() {
+        return out;
+    }
+    let count = a.points.len().max(b.points.len());
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    let mut pts = Vec::with_capacity(count);
+    for i in 0..count {
+        let u = if count > 1 {
+            i as f32 / (count - 1) as f32
+        } else {
+            0.0
+        };
+        let pa = sample_stroke_point_at(&a.points, u);
+        let pb = sample_stroke_point_at(&b.points, u);
+        pts.push(crate::stroke::StrokePoint {
+            position: [
+                lerp(pa.position[0], pb.position[0]),
+                lerp(pa.position[1], pb.position[1]),
+                lerp(pa.position[2], pb.position[2]),
+            ],
+            radius: lerp(pa.radius, pb.radius),
+            opacity: lerp(pa.opacity, pb.opacity),
+            vertex_color: [
+                lerp(pa.vertex_color[0], pb.vertex_color[0]),
+                lerp(pa.vertex_color[1], pb.vertex_color[1]),
+                lerp(pa.vertex_color[2], pb.vertex_color[2]),
+                lerp(pa.vertex_color[3], pb.vertex_color[3]),
+            ],
+            rotation: lerp(pa.rotation, pb.rotation),
+            delta_time: lerp(pa.delta_time, pb.delta_time),
+        });
+    }
+    out.points = pts;
+    out.fill_opacity = lerp(a.fill_opacity, b.fill_opacity);
+    out.hardness = lerp(a.hardness, b.hardness);
+    out
 }
