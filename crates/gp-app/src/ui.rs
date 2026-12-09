@@ -354,6 +354,7 @@ impl GreasePencilApp {
             key_g,
             key_r,
             key_s,
+            key_p,
             sel_all,
             esc,
             dup,
@@ -377,6 +378,7 @@ impl GreasePencilApp {
                 no_mod && i.key_pressed(egui::Key::G),
                 no_mod && i.key_pressed(egui::Key::R),
                 no_mod && i.key_pressed(egui::Key::S),
+                no_mod && i.key_pressed(egui::Key::P),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::A),
                 i.key_pressed(egui::Key::Escape),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::D),
@@ -487,7 +489,13 @@ impl GreasePencilApp {
         if key_s {
             self.interaction.tool = ActiveTool::Select;
             self.interaction.select_mode = SelectTransformMode::Scale;
-            self.status_message = "Select Mode: Scale (S)".into();
+            self.status_message = "Select Mode: Scale (S) — drag in/out from pivot".into();
+        }
+        if key_p {
+            self.interaction.tool = ActiveTool::Select;
+            self.interaction.select_target = SelectTarget::Layer;
+            self.interaction.select_mode = SelectTransformMode::Pivot;
+            self.status_message = "Pivot Mode (P) — click or drag anywhere to set rotation center".into();
         }
         if sel_all {
             if let Ok(mut g) = self.studio.write() {
@@ -896,9 +904,28 @@ impl GreasePencilApp {
                         ui.selectable_value(&mut self.interaction.select_mode, SelectTransformMode::Move, "Move (G)");
                         ui.selectable_value(&mut self.interaction.select_mode, SelectTransformMode::Rotate, "Rot (R)");
                         ui.selectable_value(&mut self.interaction.select_mode, SelectTransformMode::Scale, "Scale (S)");
+                        if self.interaction.select_target == SelectTarget::Layer {
+                            ui.selectable_value(&mut self.interaction.select_mode, SelectTransformMode::Pivot, "Pivot (P)")
+                                .on_hover_text("Click or drag in viewport to place the layer's center of rotation");
+                        }
                     });
                     if self.interaction.select_target == SelectTarget::Layer {
-                        ui.weak("Drag anywhere to Move/Rotate/Scale active layer.\nWith AutoKey ON, moving on a new frame auto-interpolates from Frame 1!");
+                        if ui
+                            .small_button("Center Pivot to Art")
+                            .on_hover_text("Move rotation pivot to the visual center of this layer's drawing")
+                            .clicked()
+                        {
+                            if let Ok(mut g) = self.studio.write() {
+                                let act = g.project.grease_pencil.active_layer.clone();
+                                let f = g.project.timeline.current_frame;
+                                g.push_undo(format!("Center pivot on {act}"));
+                                if g.project.grease_pencil.center_layer_pivot(&act, f).is_ok() {
+                                    self.status_message = format!("Centered rotation pivot on '{act}'");
+                                    g.notify_changed(None);
+                                }
+                            }
+                        }
+                        ui.weak("Orange ⊕ = rotation pivot.\nPress P (or click Pivot) to move it anywhere!");
                     } else {
                         ui.weak("Click: select stroke/fill\nDrag: Move / Rotate / Scale\nDrag empty: box select");
                     }
@@ -1514,6 +1541,27 @@ impl GreasePencilApp {
                         xform_edited = true;
                     }
                 });
+
+                let mut pivot_edited = false;
+                let mut piv = l.pivot;
+                ui.horizontal(|ui| {
+                    ui.label("Pivot");
+                    if ui.add(egui::DragValue::new(&mut piv[0]).speed(0.05).prefix("X:")).changed() {
+                        pivot_edited = true;
+                    }
+                    if ui.add(egui::DragValue::new(&mut piv[2]).speed(0.05).prefix("Z:")).changed() {
+                        pivot_edited = true;
+                    }
+                    if ui.small_button("Pick (P)").on_hover_text("Click in viewport to place pivot").clicked() {
+                        self.interaction.tool = ActiveTool::Select;
+                        self.interaction.select_target = SelectTarget::Layer;
+                        self.interaction.select_mode = SelectTransformMode::Pivot;
+                    }
+                });
+                if pivot_edited {
+                    l.pivot = piv;
+                    changed = true;
+                }
 
                 if xform_edited {
                     if auto_key {

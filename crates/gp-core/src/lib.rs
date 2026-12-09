@@ -214,5 +214,11 @@ mod tests {
         assert_eq!(created, 9);
         let mid_idx = gp.layer("Fills").unwrap().drawing_index_at(6).unwrap();
         assert!((gp.drawings[mid_idx].strokes[0].points[0].position[0] - 5.0).abs() < 1e-4);
+
+        // Verify movable pivot preserves visual position when relocated on a rotated layer
+        let before_pt = gp.layer("Fills").unwrap().local_transform_at(6).transform_point3(Vec3::new(5.0, 0.0, 0.0));
+        gp.set_layer_pivot("Fills", 6, [5.0, 0.0, 0.0]).unwrap();
+        let after_pt = gp.layer("Fills").unwrap().local_transform_at(6).transform_point3(Vec3::new(5.0, 0.0, 0.0));
+        assert!(before_pt.distance(after_pt) < 1e-3);
     }
 }

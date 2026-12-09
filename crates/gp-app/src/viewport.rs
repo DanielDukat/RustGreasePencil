@@ -46,13 +46,14 @@ impl ActiveTool {
     }
 }
 
-/// Transform sub-mode for the Select tool (Move `G`, Rotate `R`, Scale `S`).
+/// Transform sub-mode for the Select tool (Move `G`, Rotate `R`, Scale `S`, Pivot `P`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SelectTransformMode {
     #[default]
     Move,
     Rotate,
     Scale,
+    Pivot,
 }
 
 impl SelectTransformMode {
@@ -61,6 +62,7 @@ impl SelectTransformMode {
             SelectTransformMode::Move => "Move (G)",
             SelectTransformMode::Rotate => "Rotate (R)",
             SelectTransformMode::Scale => "Scale (S)",
+            SelectTransformMode::Pivot => "Pivot (P)",
         }
     }
 }
@@ -728,8 +730,31 @@ fn handle_viewport_input(
             }
         }
         ActiveTool::Select => {
-            // ---- MODE A: LAYER TRANSFORM (Directly moves/rotates/scales active layer with AutoKey interpolation!) ----
+            // ---- MODE A: LAYER TRANSFORM (Directly moves/rotates/scales active layer or moves its Pivot!) ----
             if interaction.select_target == SelectTarget::Layer {
+                // Pivot placement mode (P): click or drag anywhere to relocate rotation/scale center without moving art!
+                if interaction.select_mode == SelectTransformMode::Pivot {
+                    if (response.clicked_by(egui::PointerButton::Primary)
+                        || response.drag_started_by(egui::PointerButton::Primary)
+                        || response.dragged_by(egui::PointerButton::Primary))
+                        && !modifiers.alt
+                    {
+                        if let Some(lp) = local_pt {
+                            if let Ok(mut g) = studio.write() {
+                                let active_l = g.project.grease_pencil.active_layer.clone();
+                                if response.clicked_by(egui::PointerButton::Primary)
+                                    || response.drag_started_by(egui::PointerButton::Primary)
+                                {
+                                    g.push_undo(format!("Move pivot of '{}'", active_l));
+                                }
+                                let _ = g.project.grease_pencil.set_layer_pivot(&active_l, frame, lp.to_array());
+                                g.notify_changed(None);
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 if response.clicked_by(egui::PointerButton::Primary) && !modifiers.alt {
                     // Clicking a stroke on another visible unlocked layer switches active_layer cleanly!
                     if let Ok(mut g) = studio.write() {
@@ -756,7 +781,7 @@ fn handle_viewport_input(
                             ));
                             return;
                         }
-                        let (base_t, base_r, base_s, interp) = g
+                        let (base_t, base_r, base_s, interp, pivot_world) = g
                             .project
                             .grease_pencil
                             .layer(&active_l)
@@ -768,13 +793,12 @@ fn handle_viewport_input(
                                     .map(|k| k.interpolation)
                                     .or_else(|| l.transform_keys.range(..=frame).next_back().map(|(_, k)| k.interpolation))
                                     .unwrap_or(TransformInterpolation::Smooth);
-                                (t, r, s, ip)
+                                (t, r, s, ip, l.pivot_world_at(frame))
                             })
-                            .unwrap_or(([0.0; 3], [0.0; 3], [1.0; 3], TransformInterpolation::Smooth));
+                            .unwrap_or(([0.0; 3], [0.0; 3], [1.0; 3], TransformInterpolation::Smooth, Vec3::ZERO));
 
                         let ctx_l = active_layer_context(&g.project.grease_pencil, frame);
                         let start_w = camera.unproject_to_plane(local_x, local_y, w, h, plane, ctx_l.origin);
-                        let pivot_world = ctx_l.origin;
                         let pivot_screen = camera
                             .project_point(pivot_world, w, h)
                             .map(|(sp, _, _)| Pos2::new(rect.min.x + sp.x, rect.min.y + sp.y));
@@ -862,6 +886,7 @@ fn handle_viewport_input(
                                         }
                                     }
                                 }
+                                SelectTransformMode::Pivot => {}
                             }
 
                             if changed_xf {
@@ -1125,6 +1150,7 @@ fn handle_viewport_input(
                                 }
                             }
                         }
+                        SelectTransformMode::Pivot => {}
                     }
                 } else if interaction.select_box_start.is_some() {
                     interaction.select_box_curr = Some(pos);
@@ -1234,13 +1260,35 @@ fn draw_viewport_hud(
     let w = rect.width().max(1.0);
     let h = rect.height().max(1.0);
 
-    // 1. Draw selection bounding box & control vertices overlay for selected strokes on active layer
+    // 1. Draw selection bounding box, control vertices, and Layer Pivot crosshair
     let (layer_name, frame, plane, ortho, mat_name, sel_count) = {
         let g = studio.read().unwrap();
         let gp = &g.project.grease_pencil;
         let f = g.project.timeline.current_frame;
         let mut selected_count = 0usize;
         if let Ok(layer) = gp.layer(&gp.active_layer) {
+            // Draw Blender-style orange+white Layer Pivot / Origin crosshair when Select is in Layer mode!
+            if interaction.tool == ActiveTool::Select && interaction.select_target == SelectTarget::Layer {
+                let pw = layer.pivot_world_at(f);
+                if let Some((sp, _, _)) = camera.project_point(pw, w, h) {
+                    let c = Pos2::new(rect.min.x + sp.x, rect.min.y + sp.y);
+                    let outer_col = Color32::from_rgb(255, 148, 36);
+                    let inner_col = Color32::WHITE;
+                    painter.circle_stroke(c, 8.0, EguiStroke::new(2.0_f32, outer_col));
+                    painter.circle_filled(c, 3.0, inner_col);
+                    painter.line_segment([Pos2::new(c.x - 13.0, c.y), Pos2::new(c.x + 13.0, c.y)], EguiStroke::new(1.5_f32, outer_col));
+                    painter.line_segment([Pos2::new(c.x, c.y - 13.0), Pos2::new(c.x, c.y + 13.0)], EguiStroke::new(1.5_f32, outer_col));
+                    if interaction.select_mode == SelectTransformMode::Pivot {
+                        painter.text(
+                            Pos2::new(c.x + 12.0, c.y - 12.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            "Pivot (click/drag to move)",
+                            egui::FontId::proportional(11.5),
+                            Color32::from_rgb(255, 225, 130),
+                        );
+                    }
+                }
+            }
             if let Some(d_idx) = layer.drawing_index_at(f) {
                 if let Some(drawing) = gp.drawings.get(d_idx) {
                     let xf = layer.local_transform_at(f);

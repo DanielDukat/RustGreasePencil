@@ -464,6 +464,59 @@ impl GreasePencil {
         Ok(layer.transform_keys.remove(&frame_number).is_some())
     }
 
+    /// Move `layer_name`'s rotation/scale pivot to `new_pivot` (in local coordinates)
+    /// while compensating `translation` so the visual drawing does NOT jump on `frame_number`.
+    pub fn set_layer_pivot(
+        &mut self,
+        layer_name: &str,
+        frame_number: i32,
+        new_pivot: [f32; 3],
+    ) -> GpResult<()> {
+        if self.layer(layer_name)?.locked {
+            return Err(GpError::LayerLocked(layer_name.to_string()));
+        }
+        let layer = self.layer_mut(layer_name)?;
+        let old_mat = layer.local_transform_at(frame_number);
+        let p_vec = Vec3::from_array(new_pivot);
+        let old_world_of_p = old_mat.transform_point3(p_vec);
+        layer.pivot = new_pivot;
+        let new_mat = layer.local_transform_at(frame_number);
+        let new_world_of_p = new_mat.transform_point3(p_vec);
+        let delta = old_world_of_p - new_world_of_p;
+        if delta.length_squared() > 1e-10 {
+            layer.translation[0] += delta.x;
+            layer.translation[1] += delta.y;
+            layer.translation[2] += delta.z;
+            for k in layer.transform_keys.values_mut() {
+                k.translation[0] += delta.x;
+                k.translation[1] += delta.y;
+                k.translation[2] += delta.z;
+            }
+            if let Some((_, ref mut ut, _, _)) = layer.unkeyed_transform {
+                ut[0] += delta.x;
+                ut[1] += delta.y;
+                ut[2] += delta.z;
+            }
+        }
+        Ok(())
+    }
+
+    /// Center `layer_name`'s rotation/scale pivot onto the bounding-box center of its drawing at `frame_number`.
+    pub fn center_layer_pivot(&mut self, layer_name: &str, frame_number: i32) -> GpResult<[f32; 3]> {
+        let center = {
+            let layer = self.layer(layer_name)?;
+            let Some(d_idx) = layer.drawing_index_at(frame_number) else {
+                return Ok(layer.pivot);
+            };
+            let Some((mn, mx)) = self.drawings.get(d_idx).and_then(|d| d.bounds()) else {
+                return Ok(layer.pivot);
+            };
+            ((mn + mx) * 0.5).to_array()
+        };
+        self.set_layer_pivot(layer_name, frame_number, center)?;
+        Ok(center)
+    }
+
     /// Delete a keyframe at `frame_number` from `layer_name`.
     pub fn remove_frame(&mut self, layer_name: &str, frame_number: i32) -> GpResult<()> {
         if self.layer(layer_name)?.locked {

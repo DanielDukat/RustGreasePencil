@@ -113,6 +113,9 @@ pub struct Layer {
     pub translation: [f32; 3],
     pub rotation: [f32; 3],
     pub scale: [f32; 3],
+    /// Local-space pivot / center of rotation & scale (defaults to `[0, 0, 0]`).
+    #[serde(default)]
+    pub pivot: [f32; 3],
     /// Optional keyframed transform timeline (frame -> `LayerTransformKey`) with interpolation.
     #[serde(default, deserialize_with = "deserialize_transform_keys_map")]
     pub transform_keys: BTreeMap<i32, LayerTransformKey>,
@@ -146,6 +149,7 @@ impl Layer {
             translation: [0.0, 0.0, 0.0],
             rotation: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
+            pivot: [0.0, 0.0, 0.0],
             transform_keys: BTreeMap::new(),
             unkeyed_transform: None,
         }
@@ -153,7 +157,7 @@ impl Layer {
 
     /// Compute the static local-to-object 4x4 transformation matrix for this layer.
     pub fn local_transform(&self) -> Mat4 {
-        Self::trs_to_mat4(self.translation, self.rotation, self.scale)
+        Self::trs_to_mat4(self.translation, self.rotation, self.scale, self.pivot)
     }
 
     /// Evaluate `(translation, rotation, scale)` at `frame_number`, smoothly interpolating
@@ -199,7 +203,13 @@ impl Layer {
     /// Compute the evaluated 4x4 transform matrix for this layer at `frame_number`.
     pub fn local_transform_at(&self, frame_number: i32) -> Mat4 {
         let (t, r, s) = self.transform_at(frame_number);
-        Self::trs_to_mat4(t, r, s)
+        Self::trs_to_mat4(t, r, s, self.pivot)
+    }
+
+    /// World-space position of this layer's rotation/scale pivot at `frame_number`.
+    pub fn pivot_world_at(&self, frame_number: i32) -> Vec3 {
+        let (t, _, _) = self.transform_at(frame_number);
+        Vec3::from_array(t) + Vec3::from_array(self.pivot)
     }
 
     /// All transform keyframe frame numbers sorted ascending.
@@ -207,8 +217,14 @@ impl Layer {
         self.transform_keys.keys().copied().collect()
     }
 
-    fn trs_to_mat4(translation: [f32; 3], rotation: [f32; 3], scale: [f32; 3]) -> Mat4 {
+    fn trs_to_mat4(
+        translation: [f32; 3],
+        rotation: [f32; 3],
+        scale: [f32; 3],
+        pivot: [f32; 3],
+    ) -> Mat4 {
         let t = Vec3::from_array(translation);
+        let p = Vec3::from_array(pivot);
         let r = Quat::from_euler(EulerRot::XYZ, rotation[0], rotation[1], rotation[2]);
         let safe = |v: f32| {
             if !v.is_finite() {
@@ -220,7 +236,10 @@ impl Layer {
             }
         };
         let s = Vec3::new(safe(scale[0]), safe(scale[1]), safe(scale[2]));
-        Mat4::from_scale_rotation_translation(s, r, t)
+        Mat4::from_translation(t + p)
+            * Mat4::from_quat(r)
+            * Mat4::from_scale(s)
+            * Mat4::from_translation(-p)
     }
 
     /// Return the active `(start_frame, GreasePencilFrame)` at scene frame `frame_number`,
