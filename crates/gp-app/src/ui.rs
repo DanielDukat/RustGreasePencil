@@ -770,7 +770,28 @@ impl GreasePencilApp {
                 if let Ok(mut g) = self.studio.write() {
                     ui.checkbox(&mut g.show_grid, "Grid");
                     ui.checkbox(&mut g.project.grease_pencil.onion_skinning.enabled, "Onion");
-                    ui.checkbox(&mut g.project.grease_pencil.auto_keyframe, "AutoKey");
+                    let auto_on = g.project.grease_pencil.auto_keyframe;
+                    let auto_btn = egui::Button::new(
+                        RichText::new(if auto_on { "● AutoKey" } else { "○ AutoKey" })
+                            .color(if auto_on {
+                                Color32::from_rgb(255, 110, 95)
+                            } else {
+                                Color32::from_rgb(165, 170, 180)
+                            }),
+                    );
+                    if ui
+                        .add(auto_btn)
+                        .on_hover_text("Toggle Auto-Keyframing (ON = automatically keys drawings & transforms; OFF = press I to key)")
+                        .clicked()
+                    {
+                        g.project.grease_pencil.auto_keyframe = !auto_on;
+                        self.status_message = if g.project.grease_pencil.auto_keyframe {
+                            "AutoKey ON".into()
+                        } else {
+                            "AutoKey OFF (press I to key transforms manually)".into()
+                        };
+                        g.notify_changed(None);
+                    }
                     ui.checkbox(&mut g.camera.orthographic, "Ortho");
                     ui.separator();
                     egui::ComboBox::from_id_salt("plane_combo")
@@ -1418,6 +1439,7 @@ impl GreasePencilApp {
                         l.translation = loc;
                         l.rotation = rot;
                         l.scale = scl;
+                        l.unkeyed_transform = None;
                         l.transform_keys.insert(
                             cur_f,
                             LayerTransformKey {
@@ -1494,13 +1516,14 @@ impl GreasePencilApp {
                 });
 
                 if xform_edited {
-                    let had_keys = !l.transform_keys.is_empty();
-                    l.translation = loc;
-                    l.rotation = rot;
-                    l.scale = scl;
-                    // Auto-key transform: if this is the very first keyframe and we're past frame_start,
-                    // automatically seed frame_start with the original resting pose so it interpolates immediately!
-                    if auto_key || had_keys {
+                    if auto_key {
+                        let had_keys = !l.transform_keys.is_empty();
+                        l.translation = loc;
+                        l.rotation = rot;
+                        l.scale = scl;
+                        l.unkeyed_transform = None;
+                        // If this is the very first keyframe and we're past frame_start,
+                        // automatically seed frame_start with the original resting pose so it interpolates immediately!
                         if !had_keys && cur_f != f_start {
                             l.transform_keys.insert(
                                 f_start,
@@ -1521,6 +1544,13 @@ impl GreasePencilApp {
                                 interpolation: interp,
                             },
                         );
+                    } else if l.transform_keys.is_empty() {
+                        l.translation = loc;
+                        l.rotation = rot;
+                        l.scale = scl;
+                    } else {
+                        // AutoKey OFF on a keyed layer: stage pose on this frame until user presses `I`!
+                        l.unkeyed_transform = Some((cur_f, loc, rot, scl));
                     }
                     changed = true;
                 }

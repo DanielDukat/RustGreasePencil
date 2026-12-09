@@ -357,6 +357,7 @@ impl GreasePencil {
         layer.translation = key.translation;
         layer.rotation = key.rotation;
         layer.scale = key.scale;
+        layer.unkeyed_transform = None;
         layer.transform_keys.insert(frame_number, key);
         Ok(())
     }
@@ -382,6 +383,7 @@ impl GreasePencil {
         layer.translation = new_key.translation;
         layer.rotation = new_key.rotation;
         layer.scale = new_key.scale;
+        layer.unkeyed_transform = None;
         layer.transform_keys.insert(frame_number, new_key);
         Ok(())
     }

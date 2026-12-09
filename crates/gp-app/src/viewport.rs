@@ -871,13 +871,7 @@ fn handle_viewport_input(
                                     scale: scl,
                                     interpolation: interp,
                                 };
-                                let has_keys = g
-                                    .project
-                                    .grease_pencil
-                                    .layer(&active_l)
-                                    .map(|l| !l.transform_keys.is_empty())
-                                    .unwrap_or(false);
-                                if auto_key || has_keys {
+                                if auto_key {
                                     let base = interaction.select_layer_baseline.unwrap_or_default();
                                     let _ = g
                                         .project
@@ -890,9 +884,15 @@ fn handle_viewport_input(
                                             new_key,
                                         );
                                 } else if let Ok(l) = g.project.grease_pencil.layer_mut(&active_l) {
-                                    l.translation = loc;
-                                    l.rotation = rot_v;
-                                    l.scale = scl;
+                                    // AutoKey is OFF: never auto-insert a keyframe!
+                                    if l.transform_keys.is_empty() {
+                                        l.translation = loc;
+                                        l.rotation = rot_v;
+                                        l.scale = scl;
+                                    } else {
+                                        // Hold as unkeyed pose on this frame until user presses `I` (or discards on scrub)
+                                        l.unkeyed_transform = Some((frame, loc, rot_v, scl));
+                                    }
                                 }
                                 g.notify_changed(None);
                             }

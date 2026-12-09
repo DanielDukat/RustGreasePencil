@@ -116,6 +116,10 @@ pub struct Layer {
     /// Optional keyframed transform timeline (frame -> `LayerTransformKey`) with interpolation.
     #[serde(default, deserialize_with = "deserialize_transform_keys_map")]
     pub transform_keys: BTreeMap<i32, LayerTransformKey>,
+    /// Transient unkeyed transform preview when AutoKey is OFF on a keyed layer
+    /// (matches Blender: pose freely without creating a key; press `I` to commit or scrub to discard).
+    #[serde(skip)]
+    pub unkeyed_transform: Option<(i32, [f32; 3], [f32; 3], [f32; 3])>,
 }
 
 impl Default for Layer {
@@ -143,6 +147,7 @@ impl Layer {
             rotation: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
             transform_keys: BTreeMap::new(),
+            unkeyed_transform: None,
         }
     }
 
@@ -152,8 +157,13 @@ impl Layer {
     }
 
     /// Evaluate `(translation, rotation, scale)` at `frame_number`, smoothly interpolating
-    /// between surrounding `transform_keys` when present.
+    /// between surrounding `transform_keys` when present (or returning any unkeyed pose on `frame_number`).
     pub fn transform_at(&self, frame_number: i32) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        if let Some((uf, t, r, s)) = self.unkeyed_transform {
+            if uf == frame_number {
+                return (t, r, s);
+            }
+        }
         if self.transform_keys.is_empty() {
             return (self.translation, self.rotation, self.scale);
         }
