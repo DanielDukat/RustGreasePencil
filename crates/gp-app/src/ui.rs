@@ -35,6 +35,15 @@ pub enum InspectorTab {
     Mcp,
 }
 
+#[derive(Debug, Clone)]
+pub struct CopiedKey {
+    pub layer_name: String,
+    pub frame_offset: i32,
+    pub drawing: Option<(gp_core::Drawing, KeyframeType)>,
+    pub is_end_frame: bool,
+    pub transform_key: Option<LayerTransformKey>,
+}
+
 /// Top-level `eframe::App` for RustGreasePencil Studio.
 pub struct GreasePencilApp {
     pub studio: SharedStudioState,
@@ -57,6 +66,9 @@ pub struct GreasePencilApp {
     pub material_filter: String,
     pub rename_layer_buf: String,
     pub rename_layer_target: String,
+    pub selected_keys: Vec<(String, i32)>,
+    pub copied_keys: Vec<CopiedKey>,
+    pub dragging_keys_last_frame: Option<i32>,
     pub show_credits_dialog: bool,
     pub show_about_dialog: bool,
 }
@@ -115,8 +127,187 @@ impl GreasePencilApp {
             material_filter: String::new(),
             rename_layer_buf: String::new(),
             rename_layer_target: String::new(),
+            selected_keys: Vec::new(),
+            copied_keys: Vec::new(),
+            dragging_keys_last_frame: None,
             show_credits_dialog: false,
             show_about_dialog: false,
+        }
+    }
+
+    fn copy_timeline_keys(&mut self) {
+        let g = self.studio.read().unwrap();
+        let gp = &g.project.grease_pencil;
+        let cur_frame = g.project.timeline.current_frame;
+        let active_layer = gp.active_layer.clone();
+
+        // Copy selected Dope Sheet keys if any; otherwise copy whatever key(s) sit at current_frame on active_layer.
+        let targets: Vec<(String, i32)> = if !self.selected_keys.is_empty() {
+            self.selected_keys.clone()
+        } else {
+            vec![(active_layer, cur_frame)]
+        };
+
+        let min_frame = targets.iter().map(|(_, f)| *f).min().unwrap_or(cur_frame);
+        let mut copied = Vec::new();
+        for (lname, f) in targets {
+            let Ok(layer) = gp.layer(&lname) else {
+                continue;
+            };
+            let (drawing, is_end) = match layer.frames.get(&f) {
+                Some(fr) if fr.is_end() => (None, true),
+                Some(fr) => {
+                    let d = usize::try_from(fr.drawing_index)
+                        .ok()
+                        .and_then(|di| gp.drawings.get(di))
+                        .cloned();
+                    (d.map(|dr| (dr, fr.keyframe_type)), false)
+                }
+                None => (None, false),
+            };
+            let xform = layer.transform_keys.get(&f).copied();
+            if drawing.is_some() || is_end || xform.is_some() {
+                copied.push(CopiedKey {
+                    layer_name: lname,
+                    frame_offset: f - min_frame,
+                    drawing,
+                    is_end_frame: is_end,
+                    transform_key: xform,
+                });
+            }
+        }
+
+        if copied.is_empty() {
+            self.status_message = format!("No keyframe at frame {cur_frame} to copy (click a key diamond or move playhead onto a key)");
+        } else {
+            let n = copied.len();
+            self.copied_keys = copied;
+            self.status_message = format!("Copied {n} keyframe(s) — scrub to target frame and press Ctrl+V to paste");
+        }
+    }
+
+    fn paste_timeline_keys(&mut self) {
+        if self.copied_keys.is_empty() {
+            self.status_message = "Clipboard empty — press Ctrl+C on a keyframe first".into();
+            return;
+        }
+        // If all copied keys come from one layer, paste onto the currently active layer (super intuitive!).
+        // If copied across multiple layers, paste each back onto its own layer.
+        let first_layer = self.copied_keys[0].layer_name.clone();
+        let single_layer = self.copied_keys.iter().all(|k| k.layer_name == first_layer);
+
+        if let Ok(mut g) = self.studio.write() {
+            let cur_frame = g.project.timeline.current_frame;
+            let active_layer = g.project.grease_pencil.active_layer.clone();
+            g.push_undo(format!("Paste {} keyframe(s)", self.copied_keys.len()));
+
+            let mut pasted_keys = Vec::new();
+            let mut pasted_count = 0usize;
+            for item in &self.copied_keys {
+                let target_layer = if single_layer {
+                    active_layer.clone()
+                } else {
+                    item.layer_name.clone()
+                };
+                let dst_frame = cur_frame + item.frame_offset;
+                if g.project.grease_pencil.layer(&target_layer).map(|l| l.locked).unwrap_or(true) {
+                    continue;
+                }
+                if item.is_end_frame {
+                    let _ = g.project.grease_pencil.insert_end_frame(&target_layer, dst_frame);
+                } else if let Some((ref drawing, ktype)) = item.drawing {
+                    if let Ok(d_idx) = g.project.grease_pencil.insert_frame(&target_layer, dst_frame, ktype) {
+                        g.project.grease_pencil.drawings[d_idx] = drawing.clone();
+                    }
+                }
+                if let Some(xf) = item.transform_key {
+                    let _ = g.project.grease_pencil.insert_layer_transform_key(&target_layer, dst_frame, xf);
+                }
+                if dst_frame > g.project.timeline.frame_end {
+                    g.project.timeline.frame_end = dst_frame;
+                }
+                pasted_keys.push((target_layer, dst_frame));
+                pasted_count += 1;
+            }
+            self.selected_keys = pasted_keys;
+            self.status_message = format!("Pasted {pasted_count} keyframe(s) at frame {cur_frame}");
+            g.notify_changed(None);
+        }
+    }
+
+    fn delete_timeline_keys(&mut self) -> usize {
+        let mut deleted = 0usize;
+        if let Ok(mut g) = self.studio.write() {
+            let cur = g.project.timeline.current_frame;
+            let active = g.project.grease_pencil.active_layer.clone();
+            let targets: Vec<(String, i32)> = if !self.selected_keys.is_empty() {
+                self.selected_keys.clone()
+            } else {
+                vec![(active, cur)]
+            };
+            g.push_undo("Delete timeline keyframe(s)");
+            for (lname, f) in &targets {
+                let rem_draw = g.project.grease_pencil.remove_frame(lname, *f).is_ok();
+                let rem_xf = g
+                    .project
+                    .grease_pencil
+                    .remove_layer_transform_key(lname, *f)
+                    .unwrap_or(false);
+                if rem_draw || rem_xf {
+                    deleted += 1;
+                }
+            }
+            if deleted > 0 {
+                self.selected_keys.clear();
+                self.status_message = format!("Deleted {deleted} keyframe(s)");
+                g.notify_changed(None);
+            }
+        }
+        deleted
+    }
+
+    fn shift_selected_keys(&mut self, delta: i32) {
+        if delta == 0 || self.selected_keys.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.studio.write() {
+            // Group selected frames per layer and move them atomically so overlapping moves don't clobber each other
+            let mut per_layer: std::collections::HashMap<String, Vec<i32>> = std::collections::HashMap::new();
+            for (lname, f) in &self.selected_keys {
+                per_layer.entry(lname.clone()).or_default().push(*f);
+            }
+            let mut new_selected = Vec::new();
+            for (lname, mut frames) in per_layer {
+                frames.sort_unstable();
+                frames.dedup();
+                if let Ok(layer) = g.project.grease_pencil.layer_mut(&lname) {
+                    if layer.locked {
+                        for f in frames {
+                            new_selected.push((lname.clone(), f));
+                        }
+                        continue;
+                    }
+                    let mut moved_draw = Vec::new();
+                    let mut moved_xf = Vec::new();
+                    for &f in &frames {
+                        if let Some(fr) = layer.frames.remove(&f) {
+                            moved_draw.push((f + delta, fr));
+                        }
+                        if let Some(xf) = layer.transform_keys.remove(&f) {
+                            moved_xf.push((f + delta, xf));
+                        }
+                        new_selected.push((lname.clone(), f + delta));
+                    }
+                    for (nf, fr) in moved_draw {
+                        layer.frames.insert(nf, fr);
+                    }
+                    for (nf, xf) in moved_xf {
+                        layer.transform_keys.insert(nf, xf);
+                    }
+                }
+            }
+            self.selected_keys = new_selected;
+            g.notify_changed(None);
         }
     }
 
@@ -166,6 +357,9 @@ impl GreasePencilApp {
             sel_all,
             esc,
             dup,
+            copy_k,
+            paste_k,
+            cut_k,
             del,
         ) = ctx.input(|i| {
             let no_mod = !i.modifiers.ctrl && !i.modifiers.alt;
@@ -186,6 +380,9 @@ impl GreasePencilApp {
                 i.modifiers.ctrl && i.key_pressed(egui::Key::A),
                 i.key_pressed(egui::Key::Escape),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::D),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::C),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::V),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::X),
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
             )
         });
@@ -306,6 +503,7 @@ impl GreasePencilApp {
             }
         }
         if esc {
+            self.selected_keys.clear();
             if let Ok(mut g) = self.studio.write() {
                 let layer = g.project.grease_pencil.active_layer.clone();
                 let frame = g.project.timeline.current_frame;
@@ -315,6 +513,18 @@ impl GreasePencilApp {
                     }
                     g.notify_changed(None);
                 }
+            }
+        }
+        if copy_k {
+            self.copy_timeline_keys();
+        }
+        if paste_k {
+            self.paste_timeline_keys();
+        }
+        if cut_k {
+            self.copy_timeline_keys();
+            if !self.copied_keys.is_empty() {
+                self.delete_timeline_keys();
             }
         }
         if dup {
@@ -353,7 +563,9 @@ impl GreasePencilApp {
             }
         }
         if del {
-            if let Ok(mut g) = self.studio.write() {
+            if !self.selected_keys.is_empty() {
+                self.delete_timeline_keys();
+            } else if let Ok(mut g) = self.studio.write() {
                 let layer = g.project.grease_pencil.active_layer.clone();
                 let frame = g.project.timeline.current_frame;
                 let sel_cnt = g
@@ -1772,6 +1984,9 @@ impl GreasePencilApp {
             .min_height(110.0)
             .show(ctx, |ui| {
                 // Playback & Keyframe toolbar
+                let mut want_copy_keys = false;
+                let mut want_paste_keys = false;
+                let mut want_del_keys = false;
                 ui.horizontal(|ui| {
                     if ui.button(if self.playing { "|| Pause" } else { "> Play" }).clicked() {
                         self.playing = !self.playing;
@@ -1809,13 +2024,27 @@ impl GreasePencilApp {
                         g.push_undo("Duplicate keyframe");
                         let _ = g.project.grease_pencil.duplicate_frame(&active, cur - 1, cur, false);
                     }
+                    if ui.button("Copy (Ctrl+C)").on_hover_text("Copy selected timeline keyframe(s), or key at playhead").clicked() {
+                        want_copy_keys = true;
+                    }
+                    let paste_label = if self.copied_keys.is_empty() {
+                        "Paste (Ctrl+V)".to_string()
+                    } else {
+                        format!("Paste ({})", self.copied_keys.len())
+                    };
+                    if ui
+                        .add_enabled(!self.copied_keys.is_empty(), egui::Button::new(paste_label))
+                        .on_hover_text("Paste copied keyframe(s) at current playhead frame")
+                        .clicked()
+                    {
+                        want_paste_keys = true;
+                    }
                     if ui.button("End Hold").clicked() {
                         g.push_undo("Insert end frame");
                         let _ = g.project.grease_pencil.insert_end_frame(&active, cur);
                     }
                     if ui.button("Del Key").clicked() {
-                        g.push_undo("Delete keyframe");
-                        let _ = g.project.grease_pencil.remove_frame(&active, cur);
+                        want_del_keys = true;
                     }
                     if ui.button("◆ Key Xform (I)").on_hover_text("Insert interpolated Layer Transform keyframe at current frame").clicked() {
                         let f_start = g.project.timeline.frame_start;
@@ -1863,6 +2092,15 @@ impl GreasePencilApp {
                         ui.small(&self.status_message);
                     });
                 });
+                if want_copy_keys {
+                    self.copy_timeline_keys();
+                }
+                if want_paste_keys {
+                    self.paste_timeline_keys();
+                }
+                if want_del_keys {
+                    self.delete_timeline_keys();
+                }
                 ui.separator();
 
                 // Visual Grease Pencil Dope Sheet (drawing keys = orange/gold, transform keys = cyan)
@@ -1900,22 +2138,112 @@ impl GreasePencilApp {
                 let frame_to_x = |f: i32| -> f32 {
                     track_left + ((f - frame_start) as f32 / frame_span) * (track_w - 16.0) + 8.0
                 };
+                let x_to_frame = |x: f32| -> i32 {
+                    let t = ((x - track_left - 8.0) / (track_w - 16.0)).clamp(0.0, 1.0);
+                    frame_start + (t * frame_span).round() as i32
+                };
 
-                // Scrub timeline playhead when clicking/dragging track area
-                if response.clicked() || response.dragged() {
+                let header_h = 18.0;
+                let row_h = 20.0;
+                let shift_down = ui.input(|i| i.modifiers.shift);
+
+                // Helper to hit-test a keyframe diamond at pointer `pos`
+                let hit_key_at = |pos: Pos2| -> Option<(String, i32)> {
+                    if pos.x < track_left || pos.y < rect.min.y + header_h {
+                        return None;
+                    }
+                    let r_idx = ((pos.y - (rect.min.y + header_h)) / row_h).floor() as usize;
+                    let (lname, keys, xform_keys) = rows.get(r_idx)?;
+                    let mut best: Option<(i32, f32)> = None;
+                    for &(kf, _, _) in keys {
+                        let d = (frame_to_x(kf) - pos.x).abs();
+                        if d <= 9.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                            best = Some((kf, d));
+                        }
+                    }
+                    for &xf_kf in xform_keys {
+                        let d = (frame_to_x(xf_kf) - pos.x).abs();
+                        if d <= 9.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                            best = Some((xf_kf, d));
+                        }
+                    }
+                    best.map(|(kf, _)| (lname.clone(), kf))
+                };
+
+                // Interactive Dope Sheet: Click key diamond to select, drag key to retime, or click/drag track to scrub!
+                if response.clicked() {
                     if let Some(pos) = response.interact_pointer_pos() {
-                        if pos.x >= track_left {
-                            let t = ((pos.x - track_left - 8.0) / (track_w - 16.0)).clamp(0.0, 1.0);
-                            current_frame = frame_start + (t * frame_span).round() as i32;
+                        if let Some((lname, kf)) = hit_key_at(pos) {
+                            if shift_down {
+                                if let Some(idx) = self.selected_keys.iter().position(|k| k == &(lname.clone(), kf)) {
+                                    self.selected_keys.remove(idx);
+                                } else {
+                                    self.selected_keys.push((lname.clone(), kf));
+                                }
+                            } else {
+                                self.selected_keys = vec![(lname.clone(), kf)];
+                            }
+                            current_frame = kf;
+                            if let Ok(mut g) = self.studio.write() {
+                                g.project.timeline.current_frame = kf;
+                                g.project.grease_pencil.active_layer = lname.clone();
+                            }
+                            self.status_message = format!(
+                                "Selected {} keyframe(s) — Ctrl+C to copy, drag to retime, Del to remove",
+                                self.selected_keys.len()
+                            );
+                        } else if pos.x >= track_left {
+                            if !shift_down {
+                                self.selected_keys.clear();
+                            }
+                            current_frame = x_to_frame(pos.x);
                             if let Ok(mut g) = self.studio.write() {
                                 g.project.timeline.current_frame = current_frame;
                             }
                         }
                     }
+                } else if response.drag_started() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        if let Some((lname, kf)) = hit_key_at(pos) {
+                            if !self.selected_keys.contains(&(lname.clone(), kf)) {
+                                if !shift_down {
+                                    self.selected_keys.clear();
+                                }
+                                self.selected_keys.push((lname.clone(), kf));
+                            }
+                            if let Ok(mut g) = self.studio.write() {
+                                g.push_undo("Move timeline keyframe(s)");
+                            }
+                            self.dragging_keys_last_frame = Some(kf);
+                        } else {
+                            self.dragging_keys_last_frame = None;
+                        }
+                    }
+                } else if response.dragged() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        if let Some(last_f) = self.dragging_keys_last_frame {
+                            let new_f = x_to_frame(pos.x);
+                            let delta = new_f - last_f;
+                            if delta != 0 {
+                                self.shift_selected_keys(delta);
+                                self.dragging_keys_last_frame = Some(new_f);
+                                current_frame = new_f;
+                                if let Ok(mut g) = self.studio.write() {
+                                    g.project.timeline.current_frame = current_frame;
+                                }
+                            }
+                        } else if pos.x >= track_left {
+                            current_frame = x_to_frame(pos.x);
+                            if let Ok(mut g) = self.studio.write() {
+                                g.project.timeline.current_frame = current_frame;
+                            }
+                        }
+                    }
+                } else if response.drag_stopped() {
+                    self.dragging_keys_last_frame = None;
                 }
 
                 // Frame ticks header
-                let header_h = 18.0;
                 let step = if frame_span > 80.0 { 10 } else if frame_span > 30.0 { 5 } else { 1 };
                 let mut f = frame_start;
                 while f <= frame_end {
@@ -1934,8 +2262,7 @@ impl GreasePencilApp {
                     f += step;
                 }
 
-                // Layer rows & keyframe diamonds (drawing keys + cyan transform keys)
-                let row_h = 20.0;
+                // Layer rows & keyframe diamonds (drawing keys + cyan transform keys + selection highlight)
                 for (r_idx, (layer_name, keys, xform_keys)) in rows.iter().enumerate() {
                     let y0 = rect.min.y + header_h + r_idx as f32 * row_h;
                     if y0 > rect.max.y {
@@ -2002,6 +2329,26 @@ impl GreasePencilApp {
                             diamond,
                             Color32::from_rgb(56, 224, 255),
                             Stroke::new(1.0_f32, Color32::from_rgb(16, 28, 36)),
+                        ));
+                    }
+
+                    // Bright white-gold highlight ring around selected Dope Sheet keyframes!
+                    for (sel_l, sel_f) in &self.selected_keys {
+                        if sel_l != layer_name || *sel_f < frame_start || *sel_f > frame_end {
+                            continue;
+                        }
+                        let x = frame_to_x(*sel_f);
+                        let cy = y0 + row_h * 0.5;
+                        let r = 6.5;
+                        let halo = vec![
+                            Pos2::new(x, cy - r),
+                            Pos2::new(x + r, cy),
+                            Pos2::new(x, cy + r),
+                            Pos2::new(x - r, cy),
+                        ];
+                        painter.add(egui::Shape::closed_line(
+                            halo,
+                            Stroke::new(1.8_f32, Color32::from_rgb(255, 240, 140)),
                         ));
                     }
                 }
