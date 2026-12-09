@@ -178,6 +178,89 @@ impl GreasePencil {
         Ok(())
     }
 
+    /// Rename an existing layer (uniquifying if the target name is already taken).
+    pub fn rename_layer(&mut self, old_name: &str, new_name: &str) -> GpResult<String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() || trimmed == old_name {
+            return Ok(old_name.to_string());
+        }
+        if self.root_group.find_layer(old_name).is_none() {
+            return Err(GpError::LayerNotFound(old_name.to_string()));
+        }
+        let unique = self.unique_layer_name(trimmed);
+        if let Some(layer) = self.root_group.find_layer_mut(old_name) {
+            layer.name = unique.clone();
+        }
+        if self.active_layer == old_name {
+            self.active_layer = unique.clone();
+        }
+        Ok(unique)
+    }
+
+    /// Duplicate a layer and deep-copy all of its referenced drawings.
+    pub fn duplicate_layer(&mut self, name: &str) -> GpResult<String> {
+        let src = self.layer(name)?.clone();
+        let new_name = self.unique_layer_name(&format!("{name} Copy"));
+        let mut cloned = src.clone();
+        cloned.name = new_name.clone();
+        cloned.locked = false;
+        for frame in cloned.frames.values_mut() {
+            if let Ok(old_idx) = usize::try_from(frame.drawing_index) {
+                if let Some(d) = self.drawings.get(old_idx).cloned() {
+                    let new_idx = self.drawings.len();
+                    self.drawings.push(d);
+                    frame.drawing_index = new_idx as i32;
+                }
+            }
+        }
+        self.root_group.children.push(TreeNode::Layer(cloned));
+        self.active_layer = new_name.clone();
+        Ok(new_name)
+    }
+
+    /// Move all currently selected strokes on `from_layer` at `frame` onto `to_layer`.
+    pub fn move_selected_strokes(
+        &mut self,
+        from_layer: &str,
+        to_layer: &str,
+        frame: i32,
+    ) -> GpResult<usize> {
+        if from_layer == to_layer {
+            return Ok(0);
+        }
+        if self.layer(from_layer)?.locked {
+            return Err(GpError::LayerLocked(from_layer.to_string()));
+        }
+        if self.layer(to_layer)?.locked {
+            return Err(GpError::LayerLocked(to_layer.to_string()));
+        }
+        let from_mat = self.layer(from_layer)?.local_transform();
+        let to_inv = self.layer(to_layer)?.local_transform().inverse();
+        let delta_mat = to_inv * from_mat;
+
+        let mut moved = Vec::new();
+        {
+            let src_drawing = self.drawing_for_edit(from_layer, frame, false)?;
+            let mut kept = Vec::with_capacity(src_drawing.strokes.len());
+            for mut s in src_drawing.strokes.drain(..) {
+                if s.selected {
+                    s.transform(delta_mat);
+                    moved.push(s);
+                } else {
+                    kept.push(s);
+                }
+            }
+            src_drawing.strokes = kept;
+        }
+        let count = moved.len();
+        if count > 0 {
+            let dst_drawing = self.drawing_for_edit(to_layer, frame, true)?;
+            dst_drawing.strokes.extend(moved);
+            self.active_layer = to_layer.to_string();
+        }
+        Ok(count)
+    }
+
     pub fn layer(&self, name: &str) -> GpResult<&Layer> {
         self.root_group
             .find_layer(name)
@@ -345,6 +428,38 @@ impl GreasePencil {
         let idx = self.materials.len();
         self.materials.push(mat);
         idx
+    }
+
+    /// Duplicate an existing material slot and return the new index.
+    pub fn duplicate_material(&mut self, idx: usize) -> Option<usize> {
+        let mut mat = self.materials.get(idx)?.clone();
+        mat.name = format!("{} Copy", mat.name);
+        let new_idx = self.add_material(mat);
+        self.active_material = new_idx;
+        Some(new_idx)
+    }
+
+    /// Remove a material slot (keeps at least 1 material) and remap all stroke `material_index` references.
+    pub fn remove_material(&mut self, idx: usize) -> bool {
+        if self.materials.len() <= 1 || idx >= self.materials.len() {
+            return false;
+        }
+        self.materials.remove(idx);
+        for drawing in &mut self.drawings {
+            for stroke in &mut drawing.strokes {
+                if stroke.material_index == idx {
+                    stroke.material_index = idx.saturating_sub(1).min(self.materials.len() - 1);
+                } else if stroke.material_index > idx {
+                    stroke.material_index -= 1;
+                }
+            }
+        }
+        if self.active_material >= self.materials.len() {
+            self.active_material = self.materials.len() - 1;
+        } else if self.active_material > idx {
+            self.active_material -= 1;
+        }
+        true
     }
 
     /// Reclaim drawings with zero keyframe references and remap indices cleanly.

@@ -9,7 +9,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use gp_core::types::mix_gp_color;
 use gp_core::{
-    EvaluatedScene, GpMaterial, GreasePencil, StrokeCapType, StrokePoint, StrokeRenderMode,
+    EvaluatedScene, GpMaterial, GreasePencil, LayerBlendMode, StrokeCapType, StrokePoint,
+    StrokeRenderMode,
 };
 
 #[repr(C)]
@@ -53,6 +54,7 @@ pub struct DrawBatch {
     pub fill_count: u32,
     pub stroke_start: u32,
     pub stroke_count: u32,
+    pub blend_mode: LayerBlendMode,
 }
 
 /// Complete renderable draw list extracted from an `EvaluatedScene`.
@@ -147,6 +149,11 @@ pub fn build_render_scene(
                     fc[0] = tint[0];
                     fc[1] = tint[1];
                     fc[2] = tint[2];
+                } else if stroke.selected && !layer.is_onion_ghost {
+                    // Subtle Blender-orange selection tint so fill-only strokes highlight clearly
+                    fc[0] = fc[0] * 0.72 + 1.0 * 0.28;
+                    fc[1] = fc[1] * 0.72 + 0.55 * 0.28;
+                    fc[2] = fc[2] * 0.72 + 0.12 * 0.28;
                 }
                 fc[3] = (fc[3] * stroke.fill_opacity * layer_op).clamp(0.0, 1.0);
                 if fc[3] > 0.001 {
@@ -258,6 +265,7 @@ pub fn build_render_scene(
                     fill_count,
                     stroke_start: batch_stroke_start,
                     stroke_count,
+                    blend_mode: layer.blend_mode,
                 });
             }
         }

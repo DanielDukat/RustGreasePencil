@@ -138,4 +138,34 @@ mod tests {
         let decoded: GpProject = serde_json::from_str(&json).unwrap();
         assert_eq!(project, decoded);
     }
+
+    #[test]
+    fn test_layer_and_material_editing() {
+        let mut gp = GreasePencil::new_default("EditTest");
+        let mut s = primitives::make_line(Vec3::ZERO, Vec3::X, 4, 0.03, 2);
+        s.selected = true;
+        gp.add_stroke("Lines", 1, s).unwrap();
+
+        // Rename & duplicate layer
+        let renamed = gp.rename_layer("Lines", "HeroInk").unwrap();
+        assert_eq!(renamed, "HeroInk");
+        assert_eq!(gp.active_layer, "HeroInk");
+        let dup = gp.duplicate_layer("HeroInk").unwrap();
+        assert_eq!(gp.active_layer, dup);
+
+        // Move selected strokes between layers
+        gp.active_layer = "HeroInk".to_string();
+        let moved = gp.move_selected_strokes("HeroInk", "Fills", 1).unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(gp.active_layer, "Fills");
+
+        // Duplicate & remove material with stroke index remapping
+        let before_mats = gp.materials.len();
+        let dup_mat = gp.duplicate_material(1).unwrap();
+        assert_eq!(gp.materials.len(), before_mats + 1);
+        assert_eq!(gp.active_material, dup_mat);
+        assert!(gp.remove_material(1));
+        let d_idx = gp.layer("Fills").unwrap().drawing_index_at(1).unwrap();
+        assert_eq!(gp.drawings[d_idx].strokes[0].material_index, 1);
+    }
 }

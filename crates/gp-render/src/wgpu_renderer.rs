@@ -6,6 +6,7 @@
 //! Hardware-accelerated `wgpu` Grease Pencil v3 Renderer for the native desktop viewport.
 
 use bytemuck::{Pod, Zeroable};
+use gp_core::LayerBlendMode;
 use wgpu::util::DeviceExt;
 
 use crate::camera::ViewportCamera;
@@ -24,7 +25,11 @@ pub struct GpWgpuRenderer {
     camera_bind_group: wgpu::BindGroup,
     grid_pipeline: wgpu::RenderPipeline,
     fill_pipeline: wgpu::RenderPipeline,
+    fill_pipeline_add: wgpu::RenderPipeline,
+    fill_pipeline_mul: wgpu::RenderPipeline,
     stroke_pipeline: wgpu::RenderPipeline,
+    stroke_pipeline_add: wgpu::RenderPipeline,
+    stroke_pipeline_mul: wgpu::RenderPipeline,
 
     grid_buffer: Option<wgpu::Buffer>,
     grid_count: u32,
@@ -81,6 +86,22 @@ impl GpWgpuRenderer {
         });
 
         let alpha_blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+        let add_blend = Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        });
+        let mul_blend = Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        });
 
         let basic_vbl = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<GridVertex>() as wgpu::BufferAddress,
@@ -128,35 +149,40 @@ impl GpWgpuRenderer {
             cache: None,
         });
 
-        let fill_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("gp_fill_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_basic"),
-                buffers: &[basic_vbl],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_basic"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: alpha_blend,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let make_fill = |label: &str, blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_basic"),
+                    buffers: &[basic_vbl.clone()],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_basic"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let fill_pipeline = make_fill("gp_fill_pipeline", alpha_blend);
+        let fill_pipeline_add = make_fill("gp_fill_pipeline_add", add_blend);
+        let fill_pipeline_mul = make_fill("gp_fill_pipeline_mul", mul_blend);
 
         let stroke_ibl = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<StrokeSegmentInstance>() as wgpu::BufferAddress,
@@ -190,42 +216,51 @@ impl GpWgpuRenderer {
             ],
         };
 
-        let stroke_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("gp_stroke_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_stroke"),
-                buffers: &[stroke_ibl],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_stroke"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: alpha_blend,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let make_stroke = |label: &str, blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_stroke"),
+                    buffers: &[stroke_ibl.clone()],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_stroke"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let stroke_pipeline = make_stroke("gp_stroke_pipeline", alpha_blend);
+        let stroke_pipeline_add = make_stroke("gp_stroke_pipeline_add", add_blend);
+        let stroke_pipeline_mul = make_stroke("gp_stroke_pipeline_mul", mul_blend);
 
         Self {
             camera_buffer,
             camera_bind_group,
             grid_pipeline,
             fill_pipeline,
+            fill_pipeline_add,
+            fill_pipeline_mul,
             stroke_pipeline,
+            stroke_pipeline_add,
+            stroke_pipeline_mul,
             grid_buffer: None,
             grid_count: 0,
             fill_buffer: None,
@@ -300,7 +335,12 @@ impl GpWgpuRenderer {
         for batch in &self.batches {
             if batch.fill_count > 0 {
                 if let Some(buf) = &self.fill_buffer {
-                    pass.set_pipeline(&self.fill_pipeline);
+                    let pipe = match batch.blend_mode {
+                        LayerBlendMode::Add => &self.fill_pipeline_add,
+                        LayerBlendMode::Multiply => &self.fill_pipeline_mul,
+                        _ => &self.fill_pipeline,
+                    };
+                    pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &self.camera_bind_group, &[]);
                     pass.set_vertex_buffer(0, buf.slice(..));
                     pass.draw(batch.fill_start..(batch.fill_start + batch.fill_count), 0..1);
@@ -308,7 +348,12 @@ impl GpWgpuRenderer {
             }
             if batch.stroke_count > 0 {
                 if let Some(buf) = &self.stroke_buffer {
-                    pass.set_pipeline(&self.stroke_pipeline);
+                    let pipe = match batch.blend_mode {
+                        LayerBlendMode::Add => &self.stroke_pipeline_add,
+                        LayerBlendMode::Multiply => &self.stroke_pipeline_mul,
+                        _ => &self.stroke_pipeline,
+                    };
+                    pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &self.camera_bind_group, &[]);
                     pass.set_vertex_buffer(0, buf.slice(..));
                     pass.draw(

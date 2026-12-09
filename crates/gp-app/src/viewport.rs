@@ -7,9 +7,9 @@
 
 use std::sync::Arc;
 
-use egui::{Color32, Pos2, Rect, Response, Sense, Stroke as EguiStroke, Ui};
-use glam::Vec3;
-use gp_core::{primitives, CurveType, DrawingPlane, Stroke, StrokePoint};
+use egui::{Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke as EguiStroke, Ui};
+use glam::{Mat4, Vec2, Vec3};
+use gp_core::{primitives, CurveType, DrawingPlane, GreasePencil, Stroke, StrokePoint};
 use gp_mcp::SharedStudioState;
 use gp_render::{build_render_scene, GpWgpuRenderer, RenderSceneData, ViewportCamera};
 
@@ -43,7 +43,7 @@ impl ActiveTool {
     }
 }
 
-/// Interactive brush & in-progress gesture state (GUI-thread only).
+/// Interactive brush, primitive, and selection gesture state (GUI-thread only).
 pub struct ViewportInteraction {
     pub tool: ActiveTool,
     pub brush_radius: f32,
@@ -54,6 +54,14 @@ pub struct ViewportInteraction {
     pub active_stroke: Option<Stroke>,
     pub drag_start_world: Option<Vec3>,
     pub drag_curr_world: Option<Vec3>,
+    /// Select tool: moving selected strokes in world space.
+    pub select_moving: bool,
+    pub select_last_world: Option<Vec3>,
+    /// Select tool: marquee box selection in viewport-local pixel coordinates.
+    pub select_box_start: Option<Pos2>,
+    pub select_box_curr: Option<Pos2>,
+    /// Optional transient HUD warning (e.g. trying to draw on a locked/hidden layer).
+    pub hud_notice: Option<String>,
 }
 
 impl Default for ViewportInteraction {
@@ -68,6 +76,11 @@ impl Default for ViewportInteraction {
             active_stroke: None,
             drag_start_world: None,
             drag_curr_world: None,
+            select_moving: false,
+            select_last_world: None,
+            select_box_start: None,
+            select_box_curr: None,
+            hud_notice: None,
         }
     }
 }
@@ -75,6 +88,14 @@ impl Default for ViewportInteraction {
 impl ViewportInteraction {
     pub fn select_tool(&mut self, tool: ActiveTool) {
         self.tool = tool;
+        self.active_stroke = None;
+        self.drag_start_world = None;
+        self.drag_curr_world = None;
+        self.select_moving = false;
+        self.select_last_world = None;
+        self.select_box_start = None;
+        self.select_box_curr = None;
+        self.hud_notice = None;
         match tool {
             ActiveTool::Draw => {
                 self.brush_radius = 0.032;
@@ -140,19 +161,18 @@ pub fn show_viewport(
     let available = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
 
-    // Handle keyboard camera & undo shortcuts when viewport or window has focus
+    // Handle camera & active tool interaction
     handle_viewport_input(ui, &response, rect, studio, interaction);
 
     // Snapshot evaluated scene + live preview stroke
-    let (bg_color, camera, mut scene_data) = {
+    let (bg_color, camera, scene_data) = {
         let guard = studio.read().unwrap();
         let gp = &guard.project.grease_pencil;
         let frame = guard.project.timeline.current_frame;
         let mut eval = gp.evaluate(frame);
 
-        // Append live in-progress stroke or primitive preview directly into the evaluated scene
-        if let Some(preview_stroke) = build_preview_stroke(&guard.project.grease_pencil, interaction)
-        {
+        // Append live in-progress stroke or primitive preview onto the active layer (respecting its transform)
+        if let Some(preview_stroke) = build_preview_stroke(gp, interaction) {
             if let Some(target_layer) = eval
                 .layers
                 .iter_mut()
@@ -161,11 +181,18 @@ pub fn show_viewport(
             {
                 target_layer.drawing.strokes.push(preview_stroke);
             } else {
+                let transform = gp
+                    .layer(&gp.active_layer)
+                    .map(|l| l.local_transform())
+                    .unwrap_or(Mat4::IDENTITY);
                 eval.layers.push(gp_core::EvaluatedLayer {
                     layer_name: gp.active_layer.clone(),
-                    opacity: 1.0,
-                    blend_mode: gp_core::LayerBlendMode::Regular,
-                    transform: glam::Mat4::IDENTITY,
+                    opacity: gp.layer(&gp.active_layer).map(|l| l.opacity).unwrap_or(1.0),
+                    blend_mode: gp
+                        .layer(&gp.active_layer)
+                        .map(|l| l.blend_mode)
+                        .unwrap_or(gp_core::LayerBlendMode::Regular),
+                    transform,
                     drawing: gp_core::Drawing {
                         strokes: vec![preview_stroke],
                     },
@@ -190,7 +217,6 @@ pub fn show_viewport(
     // Issue wgpu GPU paint callback
     let width = rect.width().max(1.0);
     let height = rect.height().max(1.0);
-    let _ = &mut scene_data;
     let cb = egui_wgpu::Callback::new_paint_callback(
         rect,
         GpViewportPaintCallback {
@@ -202,16 +228,13 @@ pub fn show_viewport(
     );
     ui.painter().add(cb);
 
-    // Draw subtle HUD overlay (axis orientation / active plane / brush cursor)
+    // Draw HUD overlay (selection bounding box, control points, marquee rect, brush cursor, notices)
     draw_viewport_hud(ui, rect, &response, &camera, studio, interaction);
 
     response
 }
 
-fn build_preview_stroke(
-    gp: &gp_core::GreasePencil,
-    interaction: &ViewportInteraction,
-) -> Option<Stroke> {
+fn build_preview_stroke(gp: &GreasePencil, interaction: &ViewportInteraction) -> Option<Stroke> {
     if let Some(ref s) = interaction.active_stroke {
         return Some(s.clone());
     }
@@ -230,11 +253,27 @@ fn build_preview_stroke(
         ActiveTool::Rectangle => {
             let center = (a + b) * 0.5;
             let (w, h) = plane_extents(plane, a, b);
-            Some(primitives::make_rectangle(center, w.max(0.05), h.max(0.05), plane, r, mat))
+            Some(primitives::make_rectangle(
+                center,
+                w.max(0.05),
+                h.max(0.05),
+                plane,
+                r,
+                mat,
+            ))
         }
         ActiveTool::Star => {
             let rad = a.distance(b).max(0.05);
-            Some(primitives::make_star(a, rad, rad * 0.45, 5, std::f32::consts::FRAC_PI_2, plane, r, mat))
+            Some(primitives::make_star(
+                a,
+                rad,
+                rad * 0.45,
+                5,
+                std::f32::consts::FRAC_PI_2,
+                plane,
+                r,
+                mat,
+            ))
         }
         _ => None,
     }
@@ -247,6 +286,178 @@ fn plane_extents(plane: DrawingPlane, a: Vec3, b: Vec3) -> (f32, f32) {
         DrawingPlane::TopXY => (d.x, d.y),
         DrawingPlane::SideYZ => (d.y, d.z),
     }
+}
+
+/// Active layer transform & editability info.
+struct LayerEditContext {
+    name: String,
+    origin: Vec3,
+    inv_transform: Mat4,
+    locked: bool,
+    visible: bool,
+}
+
+fn active_layer_context(gp: &GreasePencil) -> LayerEditContext {
+    if let Ok(layer) = gp.layer(&gp.active_layer) {
+        let xf = layer.local_transform();
+        LayerEditContext {
+            name: layer.name.clone(),
+            origin: Vec3::from_array(layer.translation),
+            inv_transform: xf.inverse(),
+            locked: layer.locked,
+            visible: layer.visible,
+        }
+    } else {
+        LayerEditContext {
+            name: gp.active_layer.clone(),
+            origin: Vec3::ZERO,
+            inv_transform: Mat4::IDENTITY,
+            locked: false,
+            visible: true,
+        }
+    }
+}
+
+/// Screen-space distance from point `p` to line segment `a..b`.
+fn dist_point_to_seg_2d(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq < 1e-6 {
+        return p.distance(a);
+    }
+    let t = (p - a).dot(ab) / len_sq;
+    p.distance(a + ab * t.clamp(0.0, 1.0))
+}
+
+/// Even-odd 2D point-in-polygon check for clicking inside filled Grease Pencil shapes.
+fn point_in_polygon_2d(p: Vec2, poly: &[Vec2]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let pi = poly[i];
+        let pj = poly[j];
+        let crosses = (pi.y > p.y) != (pj.y > p.y);
+        if crosses {
+            let x_int = pj.x + (p.y - pj.y) * (pi.x - pj.x) / (pi.y - pj.y);
+            if p.x < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Hit-test visible unlocked layers in top-to-bottom paint order in screen space.
+/// Returns `(layer_name, stroke_index)`.
+fn hit_test_screen(
+    gp: &GreasePencil,
+    camera: &ViewportCamera,
+    frame: i32,
+    sx: f32,
+    sy: f32,
+    w: f32,
+    h: f32,
+) -> Option<(String, usize)> {
+    let mut layers = Vec::new();
+    gp.root_group.collect_layers(true, true, &mut layers);
+    let click = Vec2::new(sx, sy);
+
+    // Inspect top-most visible unlocked layers first, and within each drawing top-most strokes first.
+    let mut best_outline: Option<(String, usize, f32)> = None;
+    let mut best_fill: Option<(String, usize)> = None;
+
+    for (layer, visible, _) in layers.into_iter().rev() {
+        if !visible || layer.locked || layer.opacity <= 0.001 {
+            continue;
+        }
+        let Some(d_idx) = layer.drawing_index_at(frame) else {
+            continue;
+        };
+        let Some(drawing) = gp.drawings.get(d_idx) else {
+            continue;
+        };
+        let xf = layer.local_transform();
+
+        for (si, stroke) in drawing.strokes.iter().enumerate().rev() {
+            let mat = gp.materials.get(stroke.material_index);
+            if let Some(m) = mat {
+                if m.hide {
+                    continue;
+                }
+            }
+            let eval_pts = stroke.evaluated_points();
+            if eval_pts.is_empty() {
+                continue;
+            }
+            let mut screen_pts = Vec::with_capacity(eval_pts.len());
+            let mut max_px_r = 2.0f32;
+            for pt in &eval_pts {
+                let wp = xf.transform_point3(pt.pos_vec3());
+                if let Some((sp, _, _)) = camera.project_point(wp, w, h) {
+                    screen_pts.push(sp);
+                    let pr = camera.world_radius_to_pixels(wp, pt.radius, w, h);
+                    if pr > max_px_r {
+                        max_px_r = pr;
+                    }
+                }
+            }
+            if screen_pts.is_empty() {
+                continue;
+            }
+
+            // 1. Direct stroke outline hit (with generous screen-space tolerance)
+            let tol = (max_px_r + 6.0).clamp(10.0, 28.0);
+            let mut min_d = f32::INFINITY;
+            if screen_pts.len() == 1 {
+                min_d = click.distance(screen_pts[0]);
+            } else {
+                let seg_count = if stroke.cyclic && screen_pts.len() > 2 {
+                    screen_pts.len()
+                } else {
+                    screen_pts.len() - 1
+                };
+                for k in 0..seg_count {
+                    let a = screen_pts[k];
+                    let b = screen_pts[(k + 1) % screen_pts.len()];
+                    let d = dist_point_to_seg_2d(click, a, b);
+                    if d < min_d {
+                        min_d = d;
+                    }
+                }
+            }
+            if min_d <= tol {
+                // Prioritize top-most layer; on same layer prefer closest stroke
+                let is_better = match &best_outline {
+                    None => true,
+                    Some((bl, _, bd)) => bl == &layer.name && min_d < *bd,
+                };
+                if is_better {
+                    best_outline = Some((layer.name.clone(), si, min_d));
+                }
+            }
+
+            // 2. Filled polygon interior hit (supports selecting solid-fill shapes with show_stroke=false!)
+            let has_fill = mat.map(|m| m.show_fill).unwrap_or(false) || stroke.cyclic;
+            if best_fill.is_none() && has_fill && screen_pts.len() >= 3 {
+                if point_in_polygon_2d(click, &screen_pts) {
+                    best_fill = Some((layer.name.clone(), si));
+                }
+            }
+        }
+        // If we found an outline or fill hit on a higher layer, return immediately so foreground wins!
+        if let Some((lname, si, _)) = best_outline {
+            return Some((lname, si));
+        }
+        if let Some(hit) = best_fill {
+            return Some(hit);
+        }
+    }
+
+    None
 }
 
 fn handle_viewport_input(
@@ -289,11 +500,18 @@ fn handle_viewport_input(
         }
     }
 
-    // 3. Interactive drawing / erasing / primitive placement on Left mouse
+    // 3. Interactive drawing / erasing / primitive placement / selection on Left mouse
     let Some(pos) = pointer_pos else {
-        // Commit if drag released outside
         if interaction.active_stroke.is_some() && !is_left {
             commit_active_stroke(studio, interaction);
+        }
+        if interaction.select_moving && !is_left {
+            interaction.select_moving = false;
+            interaction.select_last_world = None;
+        }
+        if interaction.select_box_start.is_some() && !is_left {
+            interaction.select_box_start = None;
+            interaction.select_box_curr = None;
         }
         return;
     };
@@ -303,25 +521,44 @@ fn handle_viewport_input(
     let w = rect.width().max(1.0);
     let h = rect.height().max(1.0);
 
-    let (camera, plane, active_layer, active_mat, frame) = {
+    let (camera, plane, layer_ctx, active_mat, frame) = {
         let g = studio.read().unwrap();
+        let gp = &g.project.grease_pencil;
         (
             g.camera.clone(),
-            g.project.grease_pencil.drawing_plane,
-            g.project.grease_pencil.active_layer.clone(),
-            g.project.grease_pencil.active_material,
+            gp.drawing_plane,
+            active_layer_context(gp),
+            gp.active_material,
             g.project.timeline.current_frame,
         )
     };
 
-    let world_pt = camera.unproject_to_plane(local_x, local_y, w, h, plane, Vec3::ZERO);
+    // Unproject directly onto the active layer's 3D plane and convert into local coordinates
+    let world_pt = camera.unproject_to_plane(local_x, local_y, w, h, plane, layer_ctx.origin);
+    let local_pt = world_pt.map(|wp| layer_ctx.inv_transform.transform_point3(wp));
+
+    // Guard edit tools when active layer is locked or hidden
+    let is_edit_tool = interaction.tool != ActiveTool::Select;
+    if is_edit_tool && (layer_ctx.locked || !layer_ctx.visible) {
+        if response.clicked_by(egui::PointerButton::Primary)
+            || response.drag_started_by(egui::PointerButton::Primary)
+        {
+            interaction.hud_notice = Some(if layer_ctx.locked {
+                format!("Layer '{}' is LOCKED — unlock it in the Layers panel to edit", layer_ctx.name)
+            } else {
+                format!("Layer '{}' is HIDDEN — toggle visibility in Layers panel to edit", layer_ctx.name)
+            });
+        }
+        return;
+    }
 
     match interaction.tool {
         ActiveTool::Draw | ActiveTool::Ink | ActiveTool::Airbrush => {
             if response.drag_started_by(egui::PointerButton::Primary) && !modifiers.alt {
-                if let Some(wp) = world_pt {
+                interaction.hud_notice = None;
+                if let Some(lp) = local_pt {
                     let mut s = Stroke::new(
-                        vec![StrokePoint::new(wp.x, wp.y, wp.z, interaction.brush_radius)
+                        vec![StrokePoint::new(lp.x, lp.y, lp.z, interaction.brush_radius)
                             .with_opacity(interaction.brush_opacity)],
                         active_mat,
                     );
@@ -330,15 +567,15 @@ fn handle_viewport_input(
                     interaction.active_stroke = Some(s);
                 }
             } else if response.dragged_by(egui::PointerButton::Primary) && !modifiers.alt {
-                if let (Some(wp), Some(ref mut s)) = (world_pt, &mut interaction.active_stroke) {
+                if let (Some(lp), Some(ref mut s)) = (local_pt, &mut interaction.active_stroke) {
                     let should_add = s
                         .points
                         .last()
-                        .map(|last| last.pos_vec3().distance(wp) > 0.02)
+                        .map(|last| last.pos_vec3().distance(lp) > 0.015)
                         .unwrap_or(true);
                     if should_add {
                         s.points.push(
-                            StrokePoint::new(wp.x, wp.y, wp.z, interaction.brush_radius)
+                            StrokePoint::new(lp.x, lp.y, lp.z, interaction.brush_radius)
                                 .with_opacity(interaction.brush_opacity),
                         );
                     }
@@ -346,16 +583,17 @@ fn handle_viewport_input(
             } else if response.drag_stopped_by(egui::PointerButton::Primary) {
                 commit_active_stroke(studio, interaction);
             } else if response.clicked_by(egui::PointerButton::Primary) && !modifiers.alt {
-                if let Some(wp) = world_pt {
+                interaction.hud_notice = None;
+                if let Some(lp) = local_pt {
                     let mut s = Stroke::new(
-                        vec![StrokePoint::new(wp.x, wp.y, wp.z, interaction.brush_radius)
+                        vec![StrokePoint::new(lp.x, lp.y, lp.z, interaction.brush_radius)
                             .with_opacity(interaction.brush_opacity)],
                         active_mat,
                     );
                     s.hardness = interaction.brush_hardness;
                     if let Ok(mut g) = studio.write() {
                         g.push_undo("Draw dot");
-                        let _ = g.project.grease_pencil.add_stroke(&active_layer, frame, s);
+                        let _ = g.project.grease_pencil.add_stroke(&layer_ctx.name, frame, s);
                         g.notify_changed(None);
                     }
                 }
@@ -366,7 +604,8 @@ fn handle_viewport_input(
                 || response.clicked_by(egui::PointerButton::Primary))
                 && !modifiers.alt
             {
-                if let Some(wp) = world_pt {
+                interaction.hud_notice = None;
+                if let Some(lp) = local_pt {
                     if let Ok(mut g) = studio.write() {
                         if response.drag_started_by(egui::PointerButton::Primary)
                             || response.clicked_by(egui::PointerButton::Primary)
@@ -376,9 +615,9 @@ fn handle_viewport_input(
                         if let Ok(drawing) = g
                             .project
                             .grease_pencil
-                            .drawing_for_edit(&active_layer, frame, false)
+                            .drawing_for_edit(&layer_ctx.name, frame, false)
                         {
-                            let removed = drawing.erase_sphere(wp, interaction.eraser_radius);
+                            let removed = drawing.erase_sphere(lp, interaction.eraser_radius);
                             if removed > 0 {
                                 g.notify_changed(None);
                             }
@@ -389,15 +628,16 @@ fn handle_viewport_input(
         }
         ActiveTool::Line | ActiveTool::Circle | ActiveTool::Rectangle | ActiveTool::Star => {
             if response.drag_started_by(egui::PointerButton::Primary) && !modifiers.alt {
-                interaction.drag_start_world = world_pt;
-                interaction.drag_curr_world = world_pt;
+                interaction.hud_notice = None;
+                interaction.drag_start_world = local_pt;
+                interaction.drag_curr_world = local_pt;
             } else if response.dragged_by(egui::PointerButton::Primary) && !modifiers.alt {
-                interaction.drag_curr_world = world_pt;
+                interaction.drag_curr_world = local_pt;
             } else if response.drag_stopped_by(egui::PointerButton::Primary) {
                 if let Ok(mut g) = studio.write() {
                     if let Some(s) = build_preview_stroke(&g.project.grease_pencil, interaction) {
                         g.push_undo(format!("Draw {}", interaction.tool.label()));
-                        let _ = g.project.grease_pencil.add_stroke(&active_layer, frame, s);
+                        let _ = g.project.grease_pencil.add_stroke(&layer_ctx.name, frame, s);
                         g.notify_changed(None);
                     }
                 }
@@ -407,30 +647,203 @@ fn handle_viewport_input(
         }
         ActiveTool::Select => {
             if response.clicked_by(egui::PointerButton::Primary) && !modifiers.alt {
-                if let Some(wp) = world_pt {
-                    if let Ok(mut g) = studio.write() {
-                        if let Ok(drawing) = g
-                            .project
-                            .grease_pencil
-                            .drawing_for_edit(&active_layer, frame, false)
-                        {
-                            let mut best: Option<(usize, f32)> = None;
-                            for (i, s) in drawing.strokes.iter().enumerate() {
-                                let d = s.distance_to_point(wp);
-                                if d < 0.25 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
-                                    best = Some((i, d));
+                interaction.hud_notice = None;
+                if let Ok(mut g) = studio.write() {
+                    let hit = hit_test_screen(&g.project.grease_pencil, &camera, frame, local_x, local_y, w, h);
+                    if let Some((hit_layer, hit_idx)) = hit {
+                        // Deselect previous layer if switching layers without Shift
+                        if !modifiers.shift && g.project.grease_pencil.active_layer != hit_layer {
+                            let old_layer = g.project.grease_pencil.active_layer.clone();
+                            if let Ok(old_d) = g.project.grease_pencil.drawing_for_edit(&old_layer, frame, false) {
+                                for s in &mut old_d.strokes {
+                                    s.selected = false;
                                 }
                             }
+                        }
+                        g.project.grease_pencil.active_layer = hit_layer.clone();
+                        if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&hit_layer, frame, false) {
+                            if !modifiers.shift {
+                                for s in &mut drawing.strokes {
+                                    s.selected = false;
+                                }
+                                if let Some(st) = drawing.strokes.get_mut(hit_idx) {
+                                    st.selected = true;
+                                }
+                            } else if let Some(st) = drawing.strokes.get_mut(hit_idx) {
+                                st.selected = !st.selected;
+                            }
+                            // Sync active material to the newly clicked stroke so Material tab reflects it
+                            if let Some(st) = drawing.strokes.get(hit_idx) {
+                                if st.selected {
+                                    g.project.grease_pencil.active_material = st.material_index;
+                                }
+                            }
+                        }
+                        g.notify_changed(None);
+                    } else if !modifiers.shift {
+                        // Clicked empty canvas: deselect strokes on active layer
+                        let cur = g.project.grease_pencil.active_layer.clone();
+                        if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&cur, frame, false) {
+                            for s in &mut drawing.strokes {
+                                s.selected = false;
+                            }
+                        }
+                        g.notify_changed(None);
+                    }
+                }
+            } else if response.drag_started_by(egui::PointerButton::Primary) && !modifiers.alt {
+                interaction.hud_notice = None;
+                if let Ok(mut g) = studio.write() {
+                    let hit = hit_test_screen(&g.project.grease_pencil, &camera, frame, local_x, local_y, w, h);
+                    if let Some((hit_layer, hit_idx)) = hit {
+                        let already_selected = g
+                            .project
+                            .grease_pencil
+                            .layer(&hit_layer)
+                            .ok()
+                            .and_then(|l| l.drawing_index_at(frame))
+                            .and_then(|di| g.project.grease_pencil.drawings.get(di))
+                            .and_then(|d| d.strokes.get(hit_idx))
+                            .map(|s| s.selected)
+                            .unwrap_or(false);
+
+                        if !already_selected {
+                            if !modifiers.shift && g.project.grease_pencil.active_layer != hit_layer {
+                                let old_layer = g.project.grease_pencil.active_layer.clone();
+                                if let Ok(old_d) = g.project.grease_pencil.drawing_for_edit(&old_layer, frame, false) {
+                                    for s in &mut old_d.strokes {
+                                        s.selected = false;
+                                    }
+                                }
+                            }
+                            g.project.grease_pencil.active_layer = hit_layer.clone();
+                            if let Ok(d) = g.project.grease_pencil.drawing_for_edit(&hit_layer, frame, false) {
+                                if !modifiers.shift {
+                                    for s in &mut d.strokes {
+                                        s.selected = false;
+                                    }
+                                }
+                                if let Some(st) = d.strokes.get_mut(hit_idx) {
+                                    st.selected = true;
+                                    g.project.grease_pencil.active_material = st.material_index;
+                                }
+                            }
+                        } else {
+                            g.project.grease_pencil.active_layer = hit_layer.clone();
+                        }
+
+                        let new_ctx = active_layer_context(&g.project.grease_pencil);
+                        let start_w = camera.unproject_to_plane(local_x, local_y, w, h, plane, new_ctx.origin);
+                        g.push_undo("Move selected strokes");
+                        interaction.select_moving = true;
+                        interaction.select_last_world = start_w;
+                        interaction.select_box_start = None;
+                        interaction.select_box_curr = None;
+                        g.notify_changed(None);
+                    } else {
+                        // Started dragging on empty canvas: begin marquee box selection!
+                        interaction.select_moving = false;
+                        interaction.select_last_world = None;
+                        interaction.select_box_start = Some(pos);
+                        interaction.select_box_curr = Some(pos);
+                    }
+                }
+            } else if response.dragged_by(egui::PointerButton::Primary) && !modifiers.alt {
+                if interaction.select_moving {
+                    if let (Some(curr_w), Some(last_w)) = (world_pt, interaction.select_last_world) {
+                        let delta_local = layer_ctx.inv_transform.transform_point3(curr_w)
+                            - layer_ctx.inv_transform.transform_point3(last_w);
+                        if delta_local.length_squared() > 1e-10 {
+                            if let Ok(mut g) = studio.write() {
+                                let cur = g.project.grease_pencil.active_layer.clone();
+                                if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&cur, frame, false) {
+                                    let xf = Mat4::from_translation(delta_local);
+                                    for s in &mut drawing.strokes {
+                                        if s.selected {
+                                            s.transform(xf);
+                                        }
+                                    }
+                                }
+                                g.notify_changed(None);
+                            }
+                            interaction.select_last_world = Some(curr_w);
+                        }
+                    }
+                } else if interaction.select_box_start.is_some() {
+                    interaction.select_box_curr = Some(pos);
+                }
+            } else if response.drag_stopped_by(egui::PointerButton::Primary) {
+                if interaction.select_moving {
+                    interaction.select_moving = false;
+                    interaction.select_last_world = None;
+                } else if let (Some(b0), Some(b1)) = (interaction.select_box_start.take(), interaction.select_box_curr.take()) {
+                    let box_rect = Rect::from_two_pos(b0, b1);
+                    if let Ok(mut g) = studio.write() {
+                        let target_layer = g.project.grease_pencil.active_layer.clone();
+                        let xf = g
+                            .project
+                            .grease_pencil
+                            .layer(&target_layer)
+                            .map(|l| l.local_transform())
+                            .unwrap_or(Mat4::IDENTITY);
+                        let mut any_hit = false;
+                        if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&target_layer, frame, false) {
                             if !modifiers.shift {
                                 for s in &mut drawing.strokes {
                                     s.selected = false;
                                 }
                             }
-                            if let Some((idx, _)) = best {
-                                drawing.strokes[idx].selected = !drawing.strokes[idx].selected;
+                            for s in &mut drawing.strokes {
+                                let hit = s.points.iter().any(|pt| {
+                                    let wp = xf.transform_point3(pt.pos_vec3());
+                                    if let Some((sp, _, _)) = camera.project_point(wp, w, h) {
+                                        box_rect.contains(Pos2::new(rect.min.x + sp.x, rect.min.y + sp.y))
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if hit {
+                                    s.selected = true;
+                                    any_hit = true;
+                                }
                             }
-                            g.notify_changed(None);
                         }
+                        // If active layer had no strokes inside the box, check top-most unlocked visible layer!
+                        if !any_hit {
+                            let candidates: Vec<(String, Mat4)> = {
+                                let mut ls = Vec::new();
+                                g.project.grease_pencil.root_group.collect_layers(true, true, &mut ls);
+                                ls.into_iter()
+                                    .rev()
+                                    .filter(|(l, vis, _)| *vis && !l.locked && l.name != target_layer)
+                                    .map(|(l, _, _)| (l.name.clone(), l.local_transform()))
+                                    .collect()
+                            };
+                            for (lname, lxf) in candidates {
+                                if let Ok(d) = g.project.grease_pencil.drawing_for_edit(&lname, frame, false) {
+                                    let mut found = false;
+                                    for s in &mut d.strokes {
+                                        let hit = s.points.iter().any(|pt| {
+                                            let wp = lxf.transform_point3(pt.pos_vec3());
+                                            if let Some((sp, _, _)) = camera.project_point(wp, w, h) {
+                                                box_rect.contains(Pos2::new(rect.min.x + sp.x, rect.min.y + sp.y))
+                                            } else {
+                                                false
+                                            }
+                                        });
+                                        if hit {
+                                            s.selected = true;
+                                            found = true;
+                                        }
+                                    }
+                                    if found {
+                                        g.project.grease_pencil.active_layer = lname;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        g.notify_changed(None);
                     }
                 }
             }
@@ -463,35 +876,151 @@ fn draw_viewport_hud(
     interaction: &ViewportInteraction,
 ) {
     let painter = ui.painter_at(rect);
+    let w = rect.width().max(1.0);
+    let h = rect.height().max(1.0);
 
-    // Top-left viewport info badge (Blender-style)
-    let (layer_name, frame, plane, ortho) = {
+    // 1. Draw selection bounding box & control vertices overlay for selected strokes on active layer
+    let (layer_name, frame, plane, ortho, mat_name, sel_count) = {
         let g = studio.read().unwrap();
+        let gp = &g.project.grease_pencil;
+        let f = g.project.timeline.current_frame;
+        let mut selected_count = 0usize;
+        if let Ok(layer) = gp.layer(&gp.active_layer) {
+            if let Some(d_idx) = layer.drawing_index_at(f) {
+                if let Some(drawing) = gp.drawings.get(d_idx) {
+                    let xf = layer.local_transform();
+                    let mut min_p = Vec2::splat(f32::INFINITY);
+                    let mut max_p = Vec2::splat(f32::NEG_INFINITY);
+                    let sel_col = Color32::from_rgb(255, 148, 36);
+                    let pt_col = Color32::from_rgba_unmultiplied(255, 185, 70, 220);
+
+                    for s in &drawing.strokes {
+                        if !s.selected {
+                            continue;
+                        }
+                        selected_count += 1;
+                        let step = (s.points.len() / 48).max(1);
+                        for (idx, pt) in s.points.iter().enumerate() {
+                            let wp = xf.transform_point3(pt.pos_vec3());
+                            if let Some((sp, _, _)) = camera.project_point(wp, w, h) {
+                                min_p = min_p.min(sp);
+                                max_p = max_p.max(sp);
+                                if idx % step == 0 {
+                                    painter.circle_filled(
+                                        Pos2::new(rect.min.x + sp.x, rect.min.y + sp.y),
+                                        2.5,
+                                        pt_col,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if selected_count > 0 && min_p.x.is_finite() {
+                        let bb = Rect::from_min_max(
+                            Pos2::new(rect.min.x + min_p.x - 6.0, rect.min.y + min_p.y - 6.0),
+                            Pos2::new(rect.min.x + max_p.x + 6.0, rect.min.y + max_p.y + 6.0),
+                        );
+                        painter.rect_stroke(
+                            bb,
+                            CornerRadius::same(2),
+                            EguiStroke::new(1.5_f32, sel_col),
+                            egui::StrokeKind::Middle,
+                        );
+                        for corner in [bb.left_top(), bb.right_top(), bb.left_bottom(), bb.right_bottom()] {
+                            painter.rect_filled(
+                                Rect::from_center_size(corner, egui::Vec2::splat(6.0)),
+                                CornerRadius::same(1),
+                                sel_col,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let mname = gp
+            .materials
+            .get(gp.active_material)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "None".into());
         (
-            g.project.grease_pencil.active_layer.clone(),
-            g.project.timeline.current_frame,
-            g.project.grease_pencil.drawing_plane,
+            gp.active_layer.clone(),
+            f,
+            gp.drawing_plane,
             g.camera.orthographic,
+            mname,
+            selected_count,
         )
     };
+
+    // 2. Draw marquee box-select rectangle while dragging
+    if let (Some(b0), Some(b1)) = (interaction.select_box_start, interaction.select_box_curr) {
+        let mrect = Rect::from_two_pos(b0, b1);
+        painter.rect_filled(
+            mrect,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(255, 148, 36, 36),
+        );
+        painter.rect_stroke(
+            mrect,
+            CornerRadius::same(2),
+            EguiStroke::new(1.5_f32, Color32::from_rgb(255, 155, 45)),
+            egui::StrokeKind::Middle,
+        );
+    }
+
+    // 3. Top-left Blender-style HUD badge with high-contrast translucent pill
+    let sel_suffix = if sel_count > 0 {
+        format!(" | {sel_count} selected")
+    } else {
+        String::new()
+    };
     let hud_text = format!(
-        "({}) {} | Frame {} | Plane: {:?} | Tool: {}",
+        "({}) Layer: {} | Mat: {} | Frame {} | Plane: {:?} | Tool: {}{}",
         if ortho { "Ortho" } else { "Persp" },
         layer_name,
+        mat_name,
         frame,
         plane,
-        interaction.tool.label()
+        interaction.tool.label(),
+        sel_suffix
     );
-    painter.text(
-        Pos2::new(rect.min.x + 12.0, rect.min.y + 10.0),
-        egui::Align2::LEFT_TOP,
+    let galley = painter.layout_no_wrap(
         hud_text,
         egui::FontId::monospace(12.0),
-        Color32::from_rgba_unmultiplied(30, 32, 38, 210),
+        Color32::from_rgb(236, 238, 244),
     );
+    let pill = Rect::from_min_size(
+        Pos2::new(rect.min.x + 8.0, rect.min.y + 8.0),
+        galley.size() + egui::Vec2::new(14.0, 8.0),
+    );
+    painter.rect_filled(
+        pill,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(20, 22, 28, 195),
+    );
+    painter.galley(Pos2::new(rect.min.x + 15.0, rect.min.y + 12.0), galley, Color32::WHITE);
 
-    // Draw brush/eraser ring cursor when hovering
-    if response.hovered() {
+    // 4. Optional HUD warning banner (e.g. locked or hidden layer)
+    if let Some(ref notice) = interaction.hud_notice {
+        let ngalley = painter.layout_no_wrap(
+            notice.clone(),
+            egui::FontId::proportional(13.0),
+            Color32::from_rgb(255, 220, 150),
+        );
+        let npill = Rect::from_min_size(
+            Pos2::new(rect.min.x + 8.0, pill.max.y + 6.0),
+            ngalley.size() + egui::Vec2::new(16.0, 8.0),
+        );
+        painter.rect_filled(
+            npill,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(120, 48, 18, 220),
+        );
+        painter.galley(Pos2::new(rect.min.x + 16.0, pill.max.y + 10.0), ngalley, Color32::WHITE);
+    }
+
+    // 5. Draw brush/eraser ring cursor when hovering (skip ring for Select tool)
+    if response.hovered() && interaction.tool != ActiveTool::Select {
         if let Some(pos) = response.hover_pos() {
             let world_r = if interaction.tool == ActiveTool::Eraser {
                 interaction.eraser_radius
@@ -502,9 +1031,9 @@ fn draw_viewport_hud(
                 .world_radius_to_pixels(camera.target, world_r, rect.width(), rect.height())
                 .clamp(4.0, 120.0);
             let ring_col = if interaction.tool == ActiveTool::Eraser {
-                Color32::from_rgba_unmultiplied(220, 70, 70, 200)
+                Color32::from_rgba_unmultiplied(235, 80, 80, 210)
             } else {
-                Color32::from_rgba_unmultiplied(40, 45, 55, 160)
+                Color32::from_rgba_unmultiplied(245, 175, 75, 190)
             };
             painter.circle_stroke(pos, px_r, EguiStroke::new(1.25_f32, ring_col));
         }

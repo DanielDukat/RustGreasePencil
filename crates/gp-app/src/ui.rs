@@ -50,6 +50,9 @@ pub struct GreasePencilApp {
     pub export_show_grid: bool,
     pub export_transparent_bg: bool,
     pub export_sheet_columns: u32,
+    pub material_filter: String,
+    pub rename_layer_buf: String,
+    pub rename_layer_target: String,
     pub show_credits_dialog: bool,
     pub show_about_dialog: bool,
 }
@@ -105,6 +108,9 @@ impl GreasePencilApp {
             export_show_grid: false,
             export_transparent_bg: false,
             export_sheet_columns: 8,
+            material_filter: String::new(),
+            rename_layer_buf: String::new(),
+            rename_layer_target: String::new(),
             show_credits_dialog: false,
             show_about_dialog: false,
         }
@@ -192,16 +198,86 @@ impl GreasePencilApp {
                     g.camera.orthographic = !g.camera.orthographic;
                 }
             }
-            if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::A) {
                 if let Ok(mut g) = self.studio.write() {
                     let layer = g.project.grease_pencil.active_layer.clone();
                     let frame = g.project.timeline.current_frame;
                     if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
-                        let before = drawing.strokes.len();
-                        drawing.strokes.retain(|s| !s.selected);
-                        if drawing.strokes.len() != before {
-                            self.status_message = format!("Deleted {} selected stroke(s)", before - drawing.strokes.len());
+                        for s in &mut drawing.strokes {
+                            s.selected = true;
                         }
+                        self.status_message = format!("Selected {} stroke(s) on '{layer}'", drawing.strokes.len());
+                        g.notify_changed(None);
+                    }
+                }
+            }
+            if i.key_pressed(egui::Key::Escape) {
+                if let Ok(mut g) = self.studio.write() {
+                    let layer = g.project.grease_pencil.active_layer.clone();
+                    let frame = g.project.timeline.current_frame;
+                    if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
+                        for s in &mut drawing.strokes {
+                            s.selected = false;
+                        }
+                        g.notify_changed(None);
+                    }
+                }
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::D) {
+                if let Ok(mut g) = self.studio.write() {
+                    let layer = g.project.grease_pencil.active_layer.clone();
+                    let frame = g.project.timeline.current_frame;
+                    let has_sel = g
+                        .project
+                        .grease_pencil
+                        .layer(&layer)
+                        .ok()
+                        .and_then(|l| l.drawing_index_at(frame))
+                        .and_then(|di| g.project.grease_pencil.drawings.get(di))
+                        .map(|d| d.strokes.iter().any(|s| s.selected))
+                        .unwrap_or(false);
+                    if has_sel {
+                        g.push_undo("Duplicate selected strokes");
+                        if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
+                            let mut dupes = Vec::new();
+                            let offset = glam::Mat4::from_translation(Vec3::new(0.18, 0.0, 0.18));
+                            for s in &mut drawing.strokes {
+                                if s.selected {
+                                    s.selected = false;
+                                    let mut copy = s.clone();
+                                    copy.selected = true;
+                                    copy.transform(offset);
+                                    dupes.push(copy);
+                                }
+                            }
+                            let n = dupes.len();
+                            drawing.strokes.extend(dupes);
+                            self.status_message = format!("Duplicated {n} stroke(s)");
+                        }
+                        g.notify_changed(None);
+                    }
+                }
+            }
+            if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
+                if let Ok(mut g) = self.studio.write() {
+                    let layer = g.project.grease_pencil.active_layer.clone();
+                    let frame = g.project.timeline.current_frame;
+                    let sel_cnt = g
+                        .project
+                        .grease_pencil
+                        .layer(&layer)
+                        .ok()
+                        .and_then(|l| l.drawing_index_at(frame))
+                        .and_then(|di| g.project.grease_pencil.drawings.get(di))
+                        .map(|d| d.strokes.iter().filter(|s| s.selected).count())
+                        .unwrap_or(0);
+                    if sel_cnt > 0 {
+                        g.push_undo("Delete selected strokes");
+                        if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
+                            drawing.strokes.retain(|s| !s.selected);
+                            self.status_message = format!("Deleted {sel_cnt} selected stroke(s)");
+                        }
+                        g.notify_changed(None);
                     }
                 }
             }
@@ -481,6 +557,131 @@ impl GreasePencilApp {
                 if self.interaction.tool == ActiveTool::Eraser {
                     ui.label("Eraser Radius");
                     ui.add(egui::Slider::new(&mut self.interaction.eraser_radius, 0.03..=0.6));
+                } else if self.interaction.tool == ActiveTool::Select {
+                    ui.weak("Click: select stroke/fill\nDrag stroke: move\nDrag empty: box select\nShift: multi-select");
+                    ui.add_space(4.0);
+                    let (sel_count, active_layer, layer_names, active_mat_name) = {
+                        let g = self.studio.read().unwrap();
+                        let gp = &g.project.grease_pencil;
+                        let f = g.project.timeline.current_frame;
+                        let cnt = gp
+                            .layer(&gp.active_layer)
+                            .ok()
+                            .and_then(|l| l.drawing_index_at(f))
+                            .and_then(|di| gp.drawings.get(di))
+                            .map(|d| d.strokes.iter().filter(|s| s.selected).count())
+                            .unwrap_or(0);
+                        let mname = gp
+                            .materials
+                            .get(gp.active_material)
+                            .map(|m| m.name.clone())
+                            .unwrap_or_else(|| "None".into());
+                        (cnt, gp.active_layer.clone(), gp.layer_names(), mname)
+                    };
+                    ui.label(RichText::new(format!("Selected: {sel_count}")).strong());
+                    ui.horizontal(|ui| {
+                        if ui.small_button("All").clicked() {
+                            if let Ok(mut g) = self.studio.write() {
+                                let f = g.project.timeline.current_frame;
+                                if let Ok(d) = g.project.grease_pencil.drawing_for_edit(&active_layer, f, false) {
+                                    for s in &mut d.strokes {
+                                        s.selected = true;
+                                    }
+                                }
+                                g.notify_changed(None);
+                            }
+                        }
+                        if ui.small_button("None").clicked() {
+                            if let Ok(mut g) = self.studio.write() {
+                                let f = g.project.timeline.current_frame;
+                                if let Ok(d) = g.project.grease_pencil.drawing_for_edit(&active_layer, f, false) {
+                                    for s in &mut d.strokes {
+                                        s.selected = false;
+                                    }
+                                }
+                                g.notify_changed(None);
+                            }
+                        }
+                    });
+                    if sel_count > 0 {
+                        if ui
+                            .button(format!("Assign '{}'", active_mat_name))
+                            .on_hover_text("Assign the active material to all selected strokes")
+                            .clicked()
+                        {
+                            if let Ok(mut g) = self.studio.write() {
+                                let mat_idx = g.project.grease_pencil.active_material;
+                                let f = g.project.timeline.current_frame;
+                                g.push_undo("Assign material to selection");
+                                if let Ok(d) = g.project.grease_pencil.drawing_for_edit(&active_layer, f, false) {
+                                    for s in &mut d.strokes {
+                                        if s.selected {
+                                            s.material_index = mat_idx;
+                                        }
+                                    }
+                                }
+                                self.status_message = format!("Assigned '{active_mat_name}' to {sel_count} stroke(s)");
+                                g.notify_changed(None);
+                            }
+                        }
+                        ui.menu_button("Move to Layer...", |ui| {
+                            for lname in &layer_names {
+                                if lname == &active_layer {
+                                    continue;
+                                }
+                                if ui.button(lname).clicked() {
+                                    if let Ok(mut g) = self.studio.write() {
+                                        let f = g.project.timeline.current_frame;
+                                        g.push_undo(format!("Move selection to {lname}"));
+                                        match g.project.grease_pencil.move_selected_strokes(&active_layer, lname, f) {
+                                            Ok(n) => {
+                                                self.status_message = format!("Moved {n} stroke(s) to '{lname}'");
+                                                g.notify_changed(None);
+                                            }
+                                            Err(e) => {
+                                                self.status_message = format!("Move failed: {e}");
+                                            }
+                                        }
+                                    }
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Duplicate").clicked() {
+                                if let Ok(mut g) = self.studio.write() {
+                                    let f = g.project.timeline.current_frame;
+                                    g.push_undo("Duplicate selected strokes");
+                                    if let Ok(d) = g.project.grease_pencil.drawing_for_edit(&active_layer, f, false) {
+                                        let offset = glam::Mat4::from_translation(Vec3::new(0.18, 0.0, 0.18));
+                                        let mut dupes = Vec::new();
+                                        for s in &mut d.strokes {
+                                            if s.selected {
+                                                s.selected = false;
+                                                let mut c = s.clone();
+                                                c.selected = true;
+                                                c.transform(offset);
+                                                dupes.push(c);
+                                            }
+                                        }
+                                        d.strokes.extend(dupes);
+                                    }
+                                    g.notify_changed(None);
+                                }
+                            }
+                            if ui.small_button("Delete").clicked() {
+                                if let Ok(mut g) = self.studio.write() {
+                                    let f = g.project.timeline.current_frame;
+                                    g.push_undo("Delete selected strokes");
+                                    if let Ok(d) = g.project.grease_pencil.drawing_for_edit(&active_layer, f, false) {
+                                        d.strokes.retain(|s| !s.selected);
+                                    }
+                                    self.status_message = format!("Deleted {sel_count} stroke(s)");
+                                    g.notify_changed(None);
+                                }
+                            }
+                        });
+                    }
                 } else {
                     ui.label("Radius");
                     ui.add(egui::Slider::new(&mut self.interaction.brush_radius, 0.005..=0.25));
@@ -495,6 +696,32 @@ impl GreasePencilApp {
                             ui.selectable_value(&mut self.interaction.curve_type, CurveType::Poly, "Poly");
                             ui.selectable_value(&mut self.interaction.curve_type, CurveType::CatmullRom, "Catmull-Rom");
                         });
+                }
+
+                // Quick Active Material swatch card right in left shelf
+                ui.add_space(8.0);
+                ui.label(RichText::new("Active Material").strong());
+                ui.separator();
+                {
+                    let (mname, s_col, f_col, show_s, show_f) = {
+                        let g = self.studio.read().unwrap();
+                        let gp = &g.project.grease_pencil;
+                        if let Some(m) = gp.materials.get(gp.active_material) {
+                            (m.name.clone(), m.stroke_rgba, m.fill_rgba, m.show_stroke, m.show_fill)
+                        } else {
+                            ("None".into(), [0.0; 4], [0.0; 4], false, false)
+                        }
+                    };
+                    ui.horizontal(|ui| {
+                        draw_material_swatch(ui, s_col, f_col, show_s, show_f, false, 18.0);
+                        if ui
+                            .selectable_label(false, mname)
+                            .on_hover_text("Click to open Materials panel")
+                            .clicked()
+                        {
+                            self.inspector_tab = InspectorTab::Materials;
+                        }
+                    });
                 }
 
                 ui.add_space(10.0);
@@ -550,111 +777,289 @@ impl GreasePencilApp {
                         self.new_layer_name.trim()
                     };
                     let actual = g.project.grease_pencil.add_layer(name, None);
-                    let start = g.project.timeline.frame_start;
-                    let _ = g.project.grease_pencil.insert_frame(&actual, start, KeyframeType::Keyframe);
-                    g.project.grease_pencil.active_layer = actual;
+                    let cur_frame = g.project.timeline.current_frame;
+                    let _ = g.project.grease_pencil.insert_frame(&actual, cur_frame, KeyframeType::Keyframe);
+                    g.project.grease_pencil.active_layer = actual.clone();
+                    self.status_message = format!("Added layer '{actual}'");
+                    g.notify_changed(None);
+                }
+            }
+        });
+
+        let (layer_names, active_name, current_frame) = {
+            let g = self.studio.read().unwrap();
+            (
+                g.project.grease_pencil.layer_names(),
+                g.project.grease_pencil.active_layer.clone(),
+                g.project.timeline.current_frame,
+            )
+        };
+
+        ui.horizontal(|ui| {
+            if ui.small_button("Solo Active").on_hover_text("Hide all layers except active").clicked() {
+                if let Ok(mut g) = self.studio.write() {
+                    g.push_undo("Solo active layer");
+                    let act = g.project.grease_pencil.active_layer.clone();
+                    for n in &layer_names {
+                        if let Ok(l) = g.project.grease_pencil.layer_mut(n) {
+                            l.visible = *n == act;
+                        }
+                    }
+                    g.notify_changed(None);
+                }
+            }
+            if ui.small_button("Show All").on_hover_text("Make all layers visible").clicked() {
+                if let Ok(mut g) = self.studio.write() {
+                    g.push_undo("Show all layers");
+                    for n in &layer_names {
+                        if let Ok(l) = g.project.grease_pencil.layer_mut(n) {
+                            l.visible = true;
+                        }
+                    }
+                    g.notify_changed(None);
+                }
+            }
+            if ui.small_button("Unlock All").on_hover_text("Unlock all layers").clicked() {
+                if let Ok(mut g) = self.studio.write() {
+                    g.push_undo("Unlock all layers");
+                    for n in &layer_names {
+                        if let Ok(l) = g.project.grease_pencil.layer_mut(n) {
+                            l.locked = false;
+                        }
+                    }
+                    g.notify_changed(None);
                 }
             }
         });
         ui.separator();
 
-        let layer_names: Vec<String> = {
-            let g = self.studio.read().unwrap();
-            g.project.grease_pencil.layer_names()
-        };
-
         let mut layer_to_remove: Option<String> = None;
+        let mut layer_to_duplicate: Option<String> = None;
         let mut layer_to_move: Option<(String, isize)> = None;
 
-        // Render top-to-bottom (reverse of bottom-to-top paint order, matching Blender Outliner)
-        for name in layer_names.iter().rev() {
-            let mut g = self.studio.write().unwrap();
-            let is_active = g.project.grease_pencil.active_layer == *name;
-            let (mut visible, mut locked, mut onion, mut opacity, key_count) = {
-                let Ok(l) = g.project.grease_pencil.layer(name) else {
-                    continue;
-                };
-                (l.visible, l.locked, l.use_onion_skinning, l.opacity, l.keyframe_numbers().len())
-            };
+        // Bounded scrollable layer stack (top-to-bottom paint order, matching Blender Outliner)
+        egui::ScrollArea::vertical()
+            .id_salt("layers_list_scroll")
+            .max_height(250.0)
+            .show(ui, |ui| {
+                for name in layer_names.iter().rev() {
+                    let mut g = self.studio.write().unwrap();
+                    let is_active = g.project.grease_pencil.active_layer == *name;
+                    let (mut visible, mut locked, stroke_cnt) = {
+                        let Ok(l) = g.project.grease_pencil.layer(name) else {
+                            continue;
+                        };
+                        let sc = l
+                            .drawing_index_at(current_frame)
+                            .and_then(|di| g.project.grease_pencil.drawings.get(di))
+                            .map(|d| d.strokes.len())
+                            .unwrap_or(0);
+                        (l.visible, l.locked, sc)
+                    };
 
-            egui::Frame::group(ui.style())
-                .fill(if is_active {
-                    Color32::from_rgb(52, 68, 92)
-                } else {
-                    Color32::from_rgb(42, 44, 50)
-                })
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(is_active, RichText::new(name).strong()).clicked() {
-                            g.project.grease_pencil.active_layer = name.clone();
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if layer_names.len() > 1 && ui.small_button("X").clicked() {
-                                layer_to_remove = Some(name.clone());
-                            }
-                            if ui.small_button("v").clicked() {
-                                layer_to_move = Some((name.clone(), -1));
-                            }
-                            if ui.small_button("^").clicked() {
-                                layer_to_move = Some((name.clone(), 1));
-                            }
-                            ui.checkbox(&mut locked, "L").on_hover_text("Lock layer");
-                            ui.checkbox(&mut visible, "V").on_hover_text("Visible");
+                    let prev_vis = visible;
+                    let prev_lock = locked;
+
+                    egui::Frame::group(ui.style())
+                        .fill(if is_active {
+                            Color32::from_rgb(52, 74, 106)
+                        } else {
+                            Color32::from_rgb(40, 42, 48)
+                        })
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let vis_btn = egui::Button::new(
+                                    RichText::new(if visible { "Vis" } else { "Hid" })
+                                        .small()
+                                        .color(if visible {
+                                            Color32::from_rgb(130, 220, 145)
+                                        } else {
+                                            Color32::from_rgb(120, 122, 130)
+                                        }),
+                                );
+                                if ui.add(vis_btn).on_hover_text("Toggle layer visibility").clicked() {
+                                    visible = !visible;
+                                }
+
+                                let lock_btn = egui::Button::new(
+                                    RichText::new(if locked { "Lock" } else { "Edit" })
+                                        .small()
+                                        .color(if locked {
+                                            Color32::from_rgb(245, 165, 65)
+                                        } else {
+                                            Color32::from_rgb(155, 160, 170)
+                                        }),
+                                );
+                                if ui.add(lock_btn).on_hover_text("Lock / unlock layer").clicked() {
+                                    locked = !locked;
+                                }
+
+                                let label_text = format!("{name} ({stroke_cnt})");
+                                if ui
+                                    .selectable_label(
+                                        is_active,
+                                        RichText::new(label_text).strong(),
+                                    )
+                                    .clicked()
+                                {
+                                    g.project.grease_pencil.active_layer = name.clone();
+                                    self.interaction.hud_notice = None;
+                                    g.notify_changed(None);
+                                }
+
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if layer_names.len() > 1
+                                        && ui.small_button("X").on_hover_text("Delete layer").clicked()
+                                    {
+                                        layer_to_remove = Some(name.clone());
+                                    }
+                                    if ui.small_button("v").on_hover_text("Move layer down (behind)").clicked() {
+                                        layer_to_move = Some((name.clone(), -1));
+                                    }
+                                    if ui.small_button("^").on_hover_text("Move layer up (in front)").clicked() {
+                                        layer_to_move = Some((name.clone(), 1));
+                                    }
+                                });
+                            });
                         });
-                    });
-                    if is_active {
-                        ui.horizontal(|ui| {
-                            ui.label("Opacity");
-                            ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut onion, "Onion Skin");
-                            ui.label(format!("{key_count} keyframe(s)"));
-                        });
+
+                    if visible != prev_vis || locked != prev_lock {
                         if let Ok(l) = g.project.grease_pencil.layer_mut(name) {
-                            ui.horizontal(|ui| {
-                                ui.label("Blend");
-                                egui::ComboBox::from_id_salt(format!("bm_{name}"))
-                                    .selected_text(format!("{:?}", l.blend_mode))
-                                    .show_ui(ui, |ui| {
-                                        for bm in [
-                                            LayerBlendMode::Regular,
-                                            LayerBlendMode::Multiply,
-                                            LayerBlendMode::Add,
-                                            LayerBlendMode::Subtract,
-                                            LayerBlendMode::HardLight,
-                                            LayerBlendMode::Divide,
-                                        ] {
-                                            ui.selectable_value(&mut l.blend_mode, bm, format!("{bm:?}"));
-                                        }
-                                    });
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Depth Y");
-                                ui.add(egui::DragValue::new(&mut l.translation[1]).speed(0.05));
-                            });
+                            l.visible = visible;
+                            l.locked = locked;
                         }
+                        self.interaction.hud_notice = None;
+                        g.notify_changed(None);
                     }
-                    if let Ok(l) = g.project.grease_pencil.layer_mut(name) {
-                        l.visible = visible;
-                        l.locked = locked;
-                        l.use_onion_skinning = onion;
-                        l.opacity = opacity;
-                    }
-                });
-        }
+                }
+            });
 
         if let Some(rem) = layer_to_remove {
             if let Ok(mut g) = self.studio.write() {
                 g.push_undo(format!("Delete layer {rem}"));
                 let _ = g.project.grease_pencil.remove_layer(&rem);
+                self.status_message = format!("Deleted layer '{rem}'");
+                g.notify_changed(None);
             }
         }
         if let Some((mv, delta)) = layer_to_move {
             if let Ok(mut g) = self.studio.write() {
+                g.push_undo(format!("Reorder layer {mv}"));
                 g.project.grease_pencil.root_group.move_layer(&mv, delta);
+                g.notify_changed(None);
             }
         }
+
+        // Pinned Active Layer Inspector (ALWAYS visible below layer list!)
+        ui.separator();
+        let active_now = {
+            let g = self.studio.read().unwrap();
+            g.project.grease_pencil.active_layer.clone()
+        };
+        if self.rename_layer_target != active_now {
+            self.rename_layer_target = active_now.clone();
+            self.rename_layer_buf = active_now.clone();
+        }
+
+        let mut g = self.studio.write().unwrap();
+        let mut changed = false;
+        let mut do_rename = false;
+
+        if g.project.grease_pencil.layer(&active_now).is_ok() {
+            ui.label(RichText::new(format!("Active Layer: {active_now}")).strong());
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.rename_layer_buf).desired_width(135.0));
+                if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    || ui.small_button("Rename").clicked()
+                {
+                    do_rename = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.small_button("Duplicate Layer").clicked() {
+                    layer_to_duplicate = Some(active_now.clone());
+                }
+                if ui.small_button("Clear Frame").on_hover_text("Delete all strokes on active layer at current frame").clicked() {
+                    let f = g.project.timeline.current_frame;
+                    g.push_undo(format!("Clear frame {f} on {active_now}"));
+                    if let Ok(d) = g.project.grease_pencil.drawing_for_edit(&active_now, f, false) {
+                        d.strokes.clear();
+                        changed = true;
+                    }
+                }
+            });
+
+            if let Ok(l) = g.project.grease_pencil.layer_mut(&active_now) {
+                let key_count = l.keyframe_numbers().len();
+                ui.horizontal(|ui| {
+                    ui.label("Opacity");
+                    if ui.add(egui::Slider::new(&mut l.opacity, 0.0..=1.0)).changed() {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut l.use_onion_skinning, "Onion Skin").changed() {
+                        changed = true;
+                    }
+                    ui.weak(format!("{key_count} keyframe(s)"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Blend");
+                    let prev_bm = l.blend_mode;
+                    egui::ComboBox::from_id_salt(format!("bm_{active_now}"))
+                        .selected_text(format!("{:?}", l.blend_mode))
+                        .show_ui(ui, |ui| {
+                            for bm in [
+                                LayerBlendMode::Regular,
+                                LayerBlendMode::Multiply,
+                                LayerBlendMode::Add,
+                            ] {
+                                ui.selectable_value(&mut l.blend_mode, bm, format!("{bm:?}"));
+                            }
+                        });
+                    if l.blend_mode != prev_bm {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Depth Y");
+                    if ui.add(egui::DragValue::new(&mut l.translation[1]).speed(0.05)).changed() {
+                        changed = true;
+                    }
+                    if ui.small_button("Reset 0").clicked() {
+                        l.translation = [0.0, 0.0, 0.0];
+                        changed = true;
+                    }
+                });
+            }
+        }
+
+        if do_rename && self.rename_layer_buf.trim() != active_now {
+            g.push_undo(format!("Rename layer {active_now}"));
+            if let Ok(new_actual) = g
+                .project
+                .grease_pencil
+                .rename_layer(&active_now, &self.rename_layer_buf)
+            {
+                self.rename_layer_target = new_actual.clone();
+                self.rename_layer_buf = new_actual.clone();
+                self.status_message = format!("Renamed layer to '{new_actual}'");
+                changed = true;
+            }
+        }
+        if let Some(dup) = layer_to_duplicate {
+            g.push_undo(format!("Duplicate layer {dup}"));
+            if let Ok(new_name) = g.project.grease_pencil.duplicate_layer(&dup) {
+                self.status_message = format!("Duplicated layer as '{new_name}'");
+                changed = true;
+            }
+        }
+        if changed {
+            g.notify_changed(None);
+        }
+        let _ = active_name;
     }
 
     fn show_materials_panel(&mut self, ui: &mut Ui) {
@@ -663,55 +1068,152 @@ impl GreasePencilApp {
             if ui.button("+ Material").clicked() {
                 if let Ok(mut g) = self.studio.write() {
                     g.push_undo("Add material");
+                    let name = if self.new_material_name.trim().is_empty() {
+                        "Material".to_string()
+                    } else {
+                        self.new_material_name.trim().to_string()
+                    };
                     let idx = g.project.grease_pencil.add_material(GpMaterial::stroke_and_fill(
-                        self.new_material_name.clone(),
+                        name,
                         [0.1, 0.1, 0.15, 1.0],
-                        [0.35, 0.7, 0.95, 0.85],
+                        [0.35, 0.7, 0.95, 0.90],
                     ));
                     g.project.grease_pencil.active_material = idx;
+                    g.notify_changed(None);
                 }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Filter");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.material_filter)
+                    .hint_text("search materials...")
+                    .desired_width(155.0),
+            );
+            if !self.material_filter.is_empty() && ui.small_button("X").clicked() {
+                self.material_filter.clear();
             }
         });
         ui.separator();
 
         let mut g = self.studio.write().unwrap();
         let active_idx = g.project.grease_pencil.active_material;
+        let filter_lc = self.material_filter.trim().to_lowercase();
         let mut selected_mat: Option<usize> = None;
-        for (i, mat) in g.project.grease_pencil.materials.iter().enumerate() {
-            let is_sel = i == active_idx;
-            ui.horizontal(|ui| {
-                let s_u8 = gp_core::types::rgba_f32_to_u8(mat.stroke_rgba);
-                let f_u8 = gp_core::types::rgba_f32_to_u8(mat.fill_rgba);
-                let swatch = if mat.show_fill && !mat.show_stroke {
-                    Color32::from_rgb(f_u8[0], f_u8[1], f_u8[2])
-                } else {
-                    Color32::from_rgb(s_u8[0], s_u8[1], s_u8[2])
-                };
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                ui.painter().rect_filled(rect, CornerRadius::same(3), swatch);
-                if ui.selectable_label(is_sel, format!("#{i} {}", mat.name)).clicked() {
-                    selected_mat = Some(i);
+        let mut toggle_hide: Option<usize> = None;
+        let mut changed = false;
+
+        // Bounded scrollable material list so Active Material controls NEVER scroll off-screen!
+        egui::ScrollArea::vertical()
+            .id_salt("materials_list_scroll")
+            .max_height(215.0)
+            .show(ui, |ui| {
+                for (i, mat) in g.project.grease_pencil.materials.iter().enumerate() {
+                    if !filter_lc.is_empty() && !mat.name.to_lowercase().contains(&filter_lc) {
+                        continue;
+                    }
+                    let is_sel = i == active_idx;
+                    ui.horizontal(|ui| {
+                        draw_material_swatch(
+                            ui,
+                            mat.stroke_rgba,
+                            mat.fill_rgba,
+                            mat.show_stroke,
+                            mat.show_fill,
+                            mat.hide,
+                            18.0,
+                        );
+                        let badge = match (mat.show_stroke, mat.show_fill) {
+                            (true, true) => "[S+F]",
+                            (true, false) => "[S]",
+                            (false, true) => "[F]",
+                            (false, false) => "[Off]",
+                        };
+                        let label = format!("#{i} {} {badge}", mat.name);
+                        if ui.selectable_label(is_sel, label).clicked() {
+                            selected_mat = Some(i);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let eye = if mat.hide { "Hid" } else { "Vis" };
+                            if ui.small_button(eye).on_hover_text("Toggle material visibility").clicked() {
+                                toggle_hide = Some(i);
+                            }
+                        });
+                    });
                 }
             });
-        }
+
         if let Some(i) = selected_mat {
             g.project.grease_pencil.active_material = i;
+            changed = true;
+        }
+        if let Some(i) = toggle_hide {
+            if let Some(m) = g.project.grease_pencil.materials.get_mut(i) {
+                m.hide = !m.hide;
+                changed = true;
+            }
         }
 
+        // Permanently Pinned Active Material Editor
         ui.separator();
         let active = g.project.grease_pencil.active_material;
+        let mat_count = g.project.grease_pencil.materials.len();
+        let mut do_duplicate = false;
+        let mut do_delete = false;
+        let mut do_assign = false;
+
         if let Some(mat) = g.project.grease_pencil.materials.get_mut(active) {
-            ui.label(RichText::new(format!("Active: {}", mat.name)).strong());
             ui.horizontal(|ui| {
-                ui.checkbox(&mut mat.show_stroke, "Stroke");
-                ui.color_edit_button_rgba_unmultiplied(&mut mat.stroke_rgba);
+                ui.label(RichText::new(format!("Material #{active}")).strong());
+                if ui.small_button("Assign to Selected").on_hover_text("Apply this material to all selected strokes on active layer").clicked() {
+                    do_assign = true;
+                }
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut mat.show_fill, "Fill");
-                ui.color_edit_button_rgba_unmultiplied(&mut mat.fill_rgba);
+                ui.label("Name");
+                if ui.add(egui::TextEdit::singleline(&mut mat.name).desired_width(180.0)).changed() {
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                let prev_s = mat.show_stroke;
+                if ui.checkbox(&mut mat.show_stroke, "Stroke").changed() {
+                    // Auto-restore opaque alpha if user enables Stroke on a fill-only material!
+                    if !prev_s && mat.show_stroke && mat.stroke_rgba[3] < 0.05 {
+                        mat.stroke_rgba[3] = 1.0;
+                    }
+                    changed = true;
+                }
+                if ui.color_edit_button_rgba_unmultiplied(&mut mat.stroke_rgba).changed() {
+                    if !mat.show_stroke && mat.stroke_rgba[3] > 0.05 {
+                        mat.show_stroke = true;
+                    }
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                let prev_f = mat.show_fill;
+                if ui.checkbox(&mut mat.show_fill, "Fill").changed() {
+                    // Auto-restore visible fill color if user enables Fill on a stroke-only material!
+                    if !prev_f && mat.show_fill && mat.fill_rgba[3] < 0.05 {
+                        if mat.fill_rgba[0] == 0.0 && mat.fill_rgba[1] == 0.0 && mat.fill_rgba[2] == 0.0 {
+                            mat.fill_rgba = [0.55, 0.65, 0.80, 1.0];
+                        } else {
+                            mat.fill_rgba[3] = 1.0;
+                        }
+                    }
+                    changed = true;
+                }
+                if ui.color_edit_button_rgba_unmultiplied(&mut mat.fill_rgba).changed() {
+                    if !mat.show_fill && mat.fill_rgba[3] > 0.05 {
+                        mat.show_fill = true;
+                    }
+                    changed = true;
+                }
             });
             ui.horizontal(|ui| {
                 ui.label("Mode");
+                let prev_mode = mat.mode;
                 egui::ComboBox::from_id_salt("mat_mode")
                     .selected_text(format!("{:?}", mat.mode))
                     .show_ui(ui, |ui| {
@@ -719,8 +1221,59 @@ impl GreasePencilApp {
                         ui.selectable_value(&mut mat.mode, StrokeRenderMode::Dot, "Dots");
                         ui.selectable_value(&mut mat.mode, StrokeRenderMode::Square, "Squares");
                     });
+                if mat.mode != prev_mode {
+                    changed = true;
+                }
             });
-            ui.checkbox(&mut mat.hide, "Hide Material");
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut mat.hide, "Hide").changed() {
+                    changed = true;
+                }
+                if ui.small_button("Duplicate").clicked() {
+                    do_duplicate = true;
+                }
+                if mat_count > 1 && ui.small_button("Delete").clicked() {
+                    do_delete = true;
+                }
+            });
+        }
+
+        if do_assign {
+            let layer = g.project.grease_pencil.active_layer.clone();
+            let frame = g.project.timeline.current_frame;
+            g.push_undo("Assign material to selection");
+            let mut count = 0usize;
+            if let Ok(d) = g.project.grease_pencil.drawing_for_edit(&layer, frame, false) {
+                for s in &mut d.strokes {
+                    if s.selected {
+                        s.material_index = active;
+                        count += 1;
+                    }
+                }
+            }
+            self.status_message = if count > 0 {
+                format!("Assigned material #{active} to {count} selected stroke(s)")
+            } else {
+                "No strokes selected — use the Select tool to pick strokes first".into()
+            };
+            changed = true;
+        }
+        if do_duplicate {
+            g.push_undo("Duplicate material");
+            if let Some(new_i) = g.project.grease_pencil.duplicate_material(active) {
+                self.status_message = format!("Duplicated material as #{new_i}");
+                changed = true;
+            }
+        }
+        if do_delete {
+            g.push_undo("Delete material");
+            if g.project.grease_pencil.remove_material(active) {
+                self.status_message = format!("Deleted material #{active}");
+                changed = true;
+            }
+        }
+        if changed {
+            g.notify_changed(None);
         }
     }
 
@@ -1486,5 +2039,59 @@ impl eframe::App for GreasePencilApp {
             .show(ctx, |ui| {
                 show_viewport(ui, &self.studio, &mut self.interaction);
             });
+    }
+}
+
+/// Draw a dual-preview Grease Pencil material swatch (fill interior + stroke border + hidden slash).
+fn draw_material_swatch(
+    ui: &mut Ui,
+    stroke_rgba: [f32; 4],
+    fill_rgba: [f32; 4],
+    show_stroke: bool,
+    show_fill: bool,
+    hidden: bool,
+    size: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let painter = ui.painter();
+
+    // Neutral dark backdrop so translucent colors remain clearly visible
+    painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(32, 34, 40));
+
+    if show_fill {
+        let f = gp_core::types::rgba_f32_to_u8(fill_rgba);
+        painter.rect_filled(
+            rect.shrink(2.0),
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(f[0], f[1], f[2], f[3].max(40)),
+        );
+    }
+    if show_stroke {
+        let s = gp_core::types::rgba_f32_to_u8(stroke_rgba);
+        let col = Color32::from_rgba_unmultiplied(s[0], s[1], s[2], s[3].max(60));
+        if show_fill {
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(3),
+                Stroke::new(2.2_f32, col),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            painter.rect_filled(rect.shrink(1.5), CornerRadius::same(3), col);
+        }
+    } else if !show_fill {
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(3),
+            Stroke::new(1.0_f32, Color32::from_rgb(95, 98, 108)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    if hidden {
+        painter.line_segment(
+            [rect.left_bottom(), rect.right_top()],
+            Stroke::new(1.6_f32, Color32::from_rgb(225, 85, 85)),
+        );
     }
 }
