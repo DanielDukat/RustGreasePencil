@@ -10,8 +10,9 @@ use base64::Engine as _;
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use gp_core::{
     io, primitives, BuildMode, BuildTransition, CurveType, DrawingPlane, GpMaterial, GpModifier,
-    GpModifierKind, GpProject, KeyframeType, LayerBlendMode, ModifierInfluence, OnionSkinningMode,
-    Stroke, StrokeCapType, StrokePoint, StrokeRenderMode,
+    GpModifierKind, GpProject, KeyframeType, LayerBlendMode, LayerTransformKey, ModifierInfluence,
+    OnionSkinningMode, Stroke, StrokeCapType, StrokePoint, StrokeRenderMode,
+    TransformInterpolation,
 };
 use gp_render::{
     export_gif, export_png_sequence, export_sprite_sheet, export_video, render_scene_png,
@@ -98,6 +99,23 @@ pub fn tool_definitions() -> Value {
                     "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "set_active": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "key_layer_transform",
+            "description": "Insert, update, or delete an interpolated Layer Transform keyframe (translation, rotation in radians, scale) at a given frame.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["layer"],
+                "properties": {
+                    "layer": { "type": "string" },
+                    "frame": { "type": "integer", "description": "Timeline frame (defaults to current frame)" },
+                    "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "interpolation": { "type": "string", "enum": ["smooth", "linear", "step"] },
+                    "delete": { "type": "boolean", "description": "If true, remove the transform keyframe at this frame" }
                 }
             }
         },
@@ -486,6 +504,7 @@ pub fn build_scene_summary(state: &StudioState) -> Value {
                 "use_onion_skinning": l.use_onion_skinning,
                 "translation": l.translation,
                 "keyframes": l.keyframe_numbers(),
+                "transform_keyframes": l.transform_keyframe_numbers(),
                 "strokes_at_current_frame": stroke_count_current
             })
         })
@@ -685,6 +704,59 @@ pub fn call_tool(name: &str, args: Value, state: &SharedStudioState) -> Result<V
             }
             guard.notify_changed(Some(format!("update_layer({name})")));
             Ok(text_result(format!("Updated layer '{name}'.")))
+        }
+        "key_layer_transform" => {
+            let layer_name = args
+                .get("layer")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing layer name")?;
+            let mut guard = state.write().map_err(|_| "State lock poisoned")?;
+            let frame = args
+                .get("frame")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32)
+                .unwrap_or(guard.project.timeline.current_frame);
+            if args.get("delete").and_then(|v| v.as_bool()).unwrap_or(false) {
+                guard.push_undo(format!("MCP delete transform key {layer_name}@{frame}"));
+                let removed = guard
+                    .project
+                    .grease_pencil
+                    .remove_layer_transform_key(layer_name, frame)
+                    .map_err(|e| e.to_string())?;
+                guard.notify_changed(Some(format!("key_layer_transform(del {layer_name}@{frame})")));
+                return Ok(text_result(if removed {
+                    format!("Removed transform keyframe on '{layer_name}' at frame {frame}.")
+                } else {
+                    format!("No transform keyframe existed on '{layer_name}' at frame {frame}.")
+                }));
+            }
+            let (cur_t, cur_r, cur_s) = guard
+                .project
+                .grease_pencil
+                .layer(layer_name)
+                .map_err(|e| e.to_string())?
+                .transform_at(frame);
+            let interp = match args.get("interpolation").and_then(|v| v.as_str()) {
+                Some("linear") => TransformInterpolation::Linear,
+                Some("step") => TransformInterpolation::Step,
+                _ => TransformInterpolation::Smooth,
+            };
+            let key = LayerTransformKey {
+                translation: parse_f32_3(args.get("translation")).unwrap_or(cur_t),
+                rotation: parse_f32_3(args.get("rotation")).unwrap_or(cur_r),
+                scale: parse_f32_3(args.get("scale")).unwrap_or(cur_s),
+                interpolation: interp,
+            };
+            guard.push_undo(format!("MCP key_layer_transform {layer_name}@{frame}"));
+            guard
+                .project
+                .grease_pencil
+                .insert_layer_transform_key(layer_name, frame, key)
+                .map_err(|e| e.to_string())?;
+            guard.notify_changed(Some(format!("key_layer_transform({layer_name}@{frame})")));
+            Ok(text_result(format!(
+                "Keyed transform on '{layer_name}' at frame {frame} ({interp:?})."
+            )))
         }
         "delete_layer" => {
             let name = args

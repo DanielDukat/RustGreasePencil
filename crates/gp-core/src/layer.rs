@@ -53,6 +53,37 @@ impl GreasePencilFrame {
     }
 }
 
+/// Interpolation mode between consecutive layer transform keyframes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransformInterpolation {
+    #[default]
+    Smooth,
+    Linear,
+    Step,
+}
+
+/// Keyframed 3D transform (Location, Euler XYZ Rotation in radians, Scale) on a `Layer`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LayerTransformKey {
+    pub translation: [f32; 3],
+    pub rotation: [f32; 3],
+    pub scale: [f32; 3],
+    #[serde(default)]
+    pub interpolation: TransformInterpolation,
+}
+
+impl Default for LayerTransformKey {
+    fn default() -> Self {
+        Self {
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            interpolation: TransformInterpolation::Smooth,
+        }
+    }
+}
+
 /// Mirror of `GreasePencilLayerMask` in `DNA_grease_pencil_types.h`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerMask {
@@ -78,10 +109,13 @@ pub struct Layer {
     #[serde(deserialize_with = "deserialize_frames_map")]
     pub frames: BTreeMap<i32, GreasePencilFrame>,
     pub masks: Vec<LayerMask>,
-    /// Local 3D transform (Euler XYZ radians).
+    /// Local 3D transform (Euler XYZ radians) used when `transform_keys` is empty.
     pub translation: [f32; 3],
     pub rotation: [f32; 3],
     pub scale: [f32; 3],
+    /// Optional keyframed transform timeline (frame -> `LayerTransformKey`) with interpolation.
+    #[serde(default, deserialize_with = "deserialize_transform_keys_map")]
+    pub transform_keys: BTreeMap<i32, LayerTransformKey>,
 }
 
 impl Default for Layer {
@@ -108,19 +142,65 @@ impl Layer {
             translation: [0.0, 0.0, 0.0],
             rotation: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
+            transform_keys: BTreeMap::new(),
         }
     }
 
-    /// Compute the local-to-object 4x4 transformation matrix for this layer.
+    /// Compute the static local-to-object 4x4 transformation matrix for this layer.
     pub fn local_transform(&self) -> Mat4 {
-        let t = Vec3::from_array(self.translation);
-        let r = Quat::from_euler(
-            EulerRot::XYZ,
-            self.rotation[0],
-            self.rotation[1],
-            self.rotation[2],
-        );
-        let s = Vec3::from_array(self.scale);
+        Self::trs_to_mat4(self.translation, self.rotation, self.scale)
+    }
+
+    /// Evaluate `(translation, rotation, scale)` at `frame_number`, smoothly interpolating
+    /// between surrounding `transform_keys` when present.
+    pub fn transform_at(&self, frame_number: i32) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        if self.transform_keys.is_empty() {
+            return (self.translation, self.rotation, self.scale);
+        }
+        let prev = self.transform_keys.range(..=frame_number).next_back();
+        let next = self.transform_keys.range((frame_number + 1)..).next();
+        match (prev, next) {
+            (Some((&f0, k0)), Some((&f1, k1))) if f1 > f0 => {
+                let raw_t = ((frame_number - f0) as f32 / (f1 - f0) as f32).clamp(0.0, 1.0);
+                let t = match k0.interpolation {
+                    TransformInterpolation::Step => 0.0,
+                    TransformInterpolation::Linear => raw_t,
+                    TransformInterpolation::Smooth => raw_t * raw_t * (3.0 - 2.0 * raw_t),
+                };
+                let lerp3 = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+                    [
+                        a[0] + (b[0] - a[0]) * t,
+                        a[1] + (b[1] - a[1]) * t,
+                        a[2] + (b[2] - a[2]) * t,
+                    ]
+                };
+                (
+                    lerp3(k0.translation, k1.translation),
+                    lerp3(k0.rotation, k1.rotation),
+                    lerp3(k0.scale, k1.scale),
+                )
+            }
+            (Some((_, k0)), _) => (k0.translation, k0.rotation, k0.scale),
+            (None, Some((_, k1))) => (k1.translation, k1.rotation, k1.scale),
+            (None, None) => (self.translation, self.rotation, self.scale),
+        }
+    }
+
+    /// Compute the evaluated 4x4 transform matrix for this layer at `frame_number`.
+    pub fn local_transform_at(&self, frame_number: i32) -> Mat4 {
+        let (t, r, s) = self.transform_at(frame_number);
+        Self::trs_to_mat4(t, r, s)
+    }
+
+    /// All transform keyframe frame numbers sorted ascending.
+    pub fn transform_keyframe_numbers(&self) -> Vec<i32> {
+        self.transform_keys.keys().copied().collect()
+    }
+
+    fn trs_to_mat4(translation: [f32; 3], rotation: [f32; 3], scale: [f32; 3]) -> Mat4 {
+        let t = Vec3::from_array(translation);
+        let r = Quat::from_euler(EulerRot::XYZ, rotation[0], rotation[1], rotation[2]);
+        let s = Vec3::from_array(scale);
         Mat4::from_scale_rotation_translation(s, r, t)
     }
 
@@ -418,6 +498,23 @@ where
         let frame_num: i32 = k
             .parse()
             .map_err(|e| serde::de::Error::custom(format!("invalid frame key '{k}': {e}")))?;
+        out.insert(frame_num, v);
+    }
+    Ok(out)
+}
+
+fn deserialize_transform_keys_map<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<i32, LayerTransformKey>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: BTreeMap<String, LayerTransformKey> = BTreeMap::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        let frame_num: i32 = k
+            .parse()
+            .map_err(|e| serde::de::Error::custom(format!("invalid transform frame key '{k}': {e}")))?;
         out.insert(frame_num, v);
     }
     Ok(out)

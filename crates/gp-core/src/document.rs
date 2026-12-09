@@ -11,7 +11,9 @@ use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::layer::{GreasePencilFrame, Layer, LayerGroup, TreeNode};
+use crate::layer::{
+    GreasePencilFrame, Layer, LayerGroup, LayerTransformKey, TreeNode,
+};
 use crate::material::GpMaterial;
 use crate::modifiers::{apply_modifiers, evaluate_time_modifiers, GpModifier};
 use crate::stroke::{Drawing, Stroke};
@@ -234,8 +236,8 @@ impl GreasePencil {
         if self.layer(to_layer)?.locked {
             return Err(GpError::LayerLocked(to_layer.to_string()));
         }
-        let from_mat = self.layer(from_layer)?.local_transform();
-        let to_inv = self.layer(to_layer)?.local_transform().inverse();
+        let from_mat = self.layer(from_layer)?.local_transform_at(frame);
+        let to_inv = self.layer(to_layer)?.local_transform_at(frame).inverse();
         let delta_mat = to_inv * from_mat;
 
         let mut moved = Vec::new();
@@ -339,6 +341,37 @@ impl GreasePencil {
             .frames
             .insert(frame_number, GreasePencilFrame::end());
         Ok(())
+    }
+
+    /// Insert or update a layer transform keyframe at `frame_number`.
+    pub fn insert_layer_transform_key(
+        &mut self,
+        layer_name: &str,
+        frame_number: i32,
+        key: LayerTransformKey,
+    ) -> GpResult<()> {
+        if self.layer(layer_name)?.locked {
+            return Err(GpError::LayerLocked(layer_name.to_string()));
+        }
+        let layer = self.layer_mut(layer_name)?;
+        layer.translation = key.translation;
+        layer.rotation = key.rotation;
+        layer.scale = key.scale;
+        layer.transform_keys.insert(frame_number, key);
+        Ok(())
+    }
+
+    /// Delete a layer transform keyframe at `frame_number`. Returns `true` if one existed.
+    pub fn remove_layer_transform_key(
+        &mut self,
+        layer_name: &str,
+        frame_number: i32,
+    ) -> GpResult<bool> {
+        if self.layer(layer_name)?.locked {
+            return Err(GpError::LayerLocked(layer_name.to_string()));
+        }
+        let layer = self.layer_mut(layer_name)?;
+        Ok(layer.transform_keys.remove(&frame_number).is_some())
     }
 
     /// Delete a keyframe at `frame_number` from `layer_name`.
@@ -503,8 +536,8 @@ impl GreasePencil {
             if !visible || layer.opacity <= 0.0 {
                 continue;
             }
-            let transform = layer.local_transform();
             let eval_frame = evaluate_time_modifiers(&self.modifiers, &layer.name, current_frame);
+            let transform = layer.local_transform_at(eval_frame);
 
             // 1. Onion skinning ghosts (drawn behind the active frame)
             if self.onion_skinning.enabled && onion_enabled {
@@ -548,7 +581,7 @@ impl GreasePencil {
                             opacity: (layer.opacity * self.onion_skinning.opacity * fade)
                                 .clamp(0.05, 1.0),
                             blend_mode: layer.blend_mode,
-                            transform,
+                            transform: layer.local_transform_at(ghost_frame),
                             drawing,
                             onion_tint: tint,
                             is_onion_ghost: true,

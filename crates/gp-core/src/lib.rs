@@ -16,7 +16,10 @@ pub mod stroke;
 pub mod types;
 
 pub use document::{EvaluatedLayer, EvaluatedScene, GpError, GpProject, GpResult, GreasePencil, Timeline, UndoHistory};
-pub use layer::{GreasePencilFrame, Layer, LayerGroup, LayerMask, TreeNode};
+pub use layer::{
+    GreasePencilFrame, Layer, LayerGroup, LayerMask, LayerTransformKey, TransformInterpolation,
+    TreeNode,
+};
 pub use material::{FillStyle, GpMaterial, GradientType, StrokeAlignmentMode, StrokeRenderMode};
 pub use modifiers::{BuildMode, BuildTransition, GpModifier, GpModifierKind, ModifierInfluence};
 pub use stroke::{Drawing, Stroke, StrokePoint};
@@ -167,5 +170,39 @@ mod tests {
         assert!(gp.remove_material(1));
         let d_idx = gp.layer("Fills").unwrap().drawing_index_at(1).unwrap();
         assert_eq!(gp.drawings[d_idx].strokes[0].material_index, 1);
+
+        // Layer transform keyframes: Linear, Smooth, Step + JSON round-trip
+        gp.insert_layer_transform_key(
+            "Fills",
+            1,
+            LayerTransformKey {
+                translation: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                interpolation: TransformInterpolation::Linear,
+            },
+        )
+        .unwrap();
+        gp.insert_layer_transform_key(
+            "Fills",
+            11,
+            LayerTransformKey {
+                translation: [10.0, 0.0, 5.0],
+                rotation: [0.0, std::f32::consts::PI, 0.0],
+                scale: [2.0, 2.0, 2.0],
+                interpolation: TransformInterpolation::Smooth,
+            },
+        )
+        .unwrap();
+        let (t_mid, r_mid, s_mid) = gp.layer("Fills").unwrap().transform_at(6);
+        assert!((t_mid[0] - 5.0).abs() < 1e-4);
+        assert!((t_mid[2] - 2.5).abs() < 1e-4);
+        assert!((r_mid[1] - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert!((s_mid[0] - 1.5).abs() < 1e-4);
+
+        // Verify transform keys survive JSON round-trip cleanly
+        let json = serde_json::to_string(&gp).unwrap();
+        let decoded: GreasePencil = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.layer("Fills").unwrap().transform_keys.len(), 2);
     }
 }

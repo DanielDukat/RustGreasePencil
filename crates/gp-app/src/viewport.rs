@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke as EguiStroke, Ui};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use gp_core::{primitives, CurveType, DrawingPlane, GreasePencil, Stroke, StrokePoint};
 use gp_mcp::SharedStudioState;
 use gp_render::{build_render_scene, GpWgpuRenderer, RenderSceneData, ViewportCamera};
@@ -43,9 +43,29 @@ impl ActiveTool {
     }
 }
 
+/// Transform sub-mode for the Select tool (Move `G`, Rotate `R`, Scale `S`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelectTransformMode {
+    #[default]
+    Move,
+    Rotate,
+    Scale,
+}
+
+impl SelectTransformMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SelectTransformMode::Move => "Move (G)",
+            SelectTransformMode::Rotate => "Rotate (R)",
+            SelectTransformMode::Scale => "Scale (S)",
+        }
+    }
+}
+
 /// Interactive brush, primitive, and selection gesture state (GUI-thread only).
 pub struct ViewportInteraction {
     pub tool: ActiveTool,
+    pub select_mode: SelectTransformMode,
     pub brush_radius: f32,
     pub brush_opacity: f32,
     pub brush_hardness: f32,
@@ -54,9 +74,14 @@ pub struct ViewportInteraction {
     pub active_stroke: Option<Stroke>,
     pub drag_start_world: Option<Vec3>,
     pub drag_curr_world: Option<Vec3>,
-    /// Select tool: moving selected strokes in world space.
-    pub select_moving: bool,
+    /// Select tool: moving/rotating/scaling selected strokes.
+    pub select_transforming: bool,
     pub select_last_world: Option<Vec3>,
+    pub select_pivot_local: Vec3,
+    pub select_pivot_screen: Option<Pos2>,
+    pub select_last_angle: f32,
+    pub select_last_dist: f32,
+    pub select_accum_label: Option<String>,
     /// Select tool: marquee box selection in viewport-local pixel coordinates.
     pub select_box_start: Option<Pos2>,
     pub select_box_curr: Option<Pos2>,
@@ -68,6 +93,7 @@ impl Default for ViewportInteraction {
     fn default() -> Self {
         Self {
             tool: ActiveTool::Draw,
+            select_mode: SelectTransformMode::Move,
             brush_radius: 0.035,
             brush_opacity: 1.0,
             brush_hardness: 0.98,
@@ -76,8 +102,13 @@ impl Default for ViewportInteraction {
             active_stroke: None,
             drag_start_world: None,
             drag_curr_world: None,
-            select_moving: false,
+            select_transforming: false,
             select_last_world: None,
+            select_pivot_local: Vec3::ZERO,
+            select_pivot_screen: None,
+            select_last_angle: 0.0,
+            select_last_dist: 1.0,
+            select_accum_label: None,
             select_box_start: None,
             select_box_curr: None,
             hud_notice: None,
@@ -91,10 +122,7 @@ impl ViewportInteraction {
         self.active_stroke = None;
         self.drag_start_world = None;
         self.drag_curr_world = None;
-        self.select_moving = false;
-        self.select_last_world = None;
-        self.select_box_start = None;
-        self.select_box_curr = None;
+        self.cancel_select_gesture();
         self.hud_notice = None;
         match tool {
             ActiveTool::Draw => {
@@ -114,6 +142,15 @@ impl ViewportInteraction {
             }
             _ => {}
         }
+    }
+
+    pub fn cancel_select_gesture(&mut self) {
+        self.select_transforming = false;
+        self.select_last_world = None;
+        self.select_pivot_screen = None;
+        self.select_accum_label = None;
+        self.select_box_start = None;
+        self.select_box_curr = None;
     }
 }
 
@@ -171,7 +208,7 @@ pub fn show_viewport(
         let frame = guard.project.timeline.current_frame;
         let mut eval = gp.evaluate(frame);
 
-        // Append live in-progress stroke or primitive preview onto the active layer (respecting its transform)
+        // Append live in-progress stroke or primitive preview onto the active layer (respecting evaluated transform)
         if let Some(preview_stroke) = build_preview_stroke(gp, interaction) {
             if let Some(target_layer) = eval
                 .layers
@@ -183,7 +220,7 @@ pub fn show_viewport(
             } else {
                 let transform = gp
                     .layer(&gp.active_layer)
-                    .map(|l| l.local_transform())
+                    .map(|l| l.local_transform_at(frame))
                     .unwrap_or(Mat4::IDENTITY);
                 eval.layers.push(gp_core::EvaluatedLayer {
                     layer_name: gp.active_layer.clone(),
@@ -228,7 +265,7 @@ pub fn show_viewport(
     );
     ui.painter().add(cb);
 
-    // Draw HUD overlay (selection bounding box, control points, marquee rect, brush cursor, notices)
+    // Draw HUD overlay (selection bounding box, control points, pivot, marquee rect, brush cursor, notices)
     draw_viewport_hud(ui, rect, &response, &camera, studio, interaction);
 
     response
@@ -288,21 +325,24 @@ fn plane_extents(plane: DrawingPlane, a: Vec3, b: Vec3) -> (f32, f32) {
     }
 }
 
-/// Active layer transform & editability info.
+/// Active layer evaluated transform & editability info at `frame`.
 struct LayerEditContext {
     name: String,
     origin: Vec3,
+    transform: Mat4,
     inv_transform: Mat4,
     locked: bool,
     visible: bool,
 }
 
-fn active_layer_context(gp: &GreasePencil) -> LayerEditContext {
+fn active_layer_context(gp: &GreasePencil, frame: i32) -> LayerEditContext {
     if let Ok(layer) = gp.layer(&gp.active_layer) {
-        let xf = layer.local_transform();
+        let (tr, _, _) = layer.transform_at(frame);
+        let xf = layer.local_transform_at(frame);
         LayerEditContext {
             name: layer.name.clone(),
-            origin: Vec3::from_array(layer.translation),
+            origin: Vec3::from_array(tr),
+            transform: xf,
             inv_transform: xf.inverse(),
             locked: layer.locked,
             visible: layer.visible,
@@ -311,10 +351,36 @@ fn active_layer_context(gp: &GreasePencil) -> LayerEditContext {
         LayerEditContext {
             name: gp.active_layer.clone(),
             origin: Vec3::ZERO,
+            transform: Mat4::IDENTITY,
             inv_transform: Mat4::IDENTITY,
             locked: false,
             visible: true,
         }
+    }
+}
+
+/// Compute local-space centroid of all selected strokes on `layer_name` at `frame`.
+pub fn selected_strokes_centroid(gp: &GreasePencil, layer_name: &str, frame: i32) -> Option<Vec3> {
+    let layer = gp.layer(layer_name).ok()?;
+    let d_idx = layer.drawing_index_at(frame)?;
+    let drawing = gp.drawings.get(d_idx)?;
+    let mut min_v = Vec3::splat(f32::INFINITY);
+    let mut max_v = Vec3::splat(f32::NEG_INFINITY);
+    let mut any = false;
+    for s in &drawing.strokes {
+        if !s.selected {
+            continue;
+        }
+        if let Some((a, b)) = s.bounds() {
+            min_v = min_v.min(a);
+            max_v = max_v.max(b);
+            any = true;
+        }
+    }
+    if any {
+        Some((min_v + max_v) * 0.5)
+    } else {
+        None
     }
 }
 
@@ -366,7 +432,6 @@ fn hit_test_screen(
     gp.root_group.collect_layers(true, true, &mut layers);
     let click = Vec2::new(sx, sy);
 
-    // Inspect top-most visible unlocked layers first, and within each drawing top-most strokes first.
     let mut best_outline: Option<(String, usize, f32)> = None;
     let mut best_fill: Option<(String, usize)> = None;
 
@@ -380,7 +445,7 @@ fn hit_test_screen(
         let Some(drawing) = gp.drawings.get(d_idx) else {
             continue;
         };
-        let xf = layer.local_transform();
+        let xf = layer.local_transform_at(frame);
 
         for (si, stroke) in drawing.strokes.iter().enumerate().rev() {
             let mat = gp.materials.get(stroke.material_index);
@@ -409,7 +474,6 @@ fn hit_test_screen(
                 continue;
             }
 
-            // 1. Direct stroke outline hit (with generous screen-space tolerance)
             let tol = (max_px_r + 6.0).clamp(10.0, 28.0);
             let mut min_d = f32::INFINITY;
             if screen_pts.len() == 1 {
@@ -430,7 +494,6 @@ fn hit_test_screen(
                 }
             }
             if min_d <= tol {
-                // Prioritize top-most layer; on same layer prefer closest stroke
                 let is_better = match &best_outline {
                     None => true,
                     Some((bl, _, bd)) => bl == &layer.name && min_d < *bd,
@@ -440,7 +503,6 @@ fn hit_test_screen(
                 }
             }
 
-            // 2. Filled polygon interior hit (supports selecting solid-fill shapes with show_stroke=false!)
             let has_fill = mat.map(|m| m.show_fill).unwrap_or(false) || stroke.cyclic;
             if best_fill.is_none() && has_fill && screen_pts.len() >= 3 {
                 if point_in_polygon_2d(click, &screen_pts) {
@@ -448,7 +510,6 @@ fn hit_test_screen(
                 }
             }
         }
-        // If we found an outline or fill hit on a higher layer, return immediately so foreground wins!
         if let Some((lname, si, _)) = best_outline {
             return Some((lname, si));
         }
@@ -458,6 +519,15 @@ fn hit_test_screen(
     }
 
     None
+}
+
+fn plane_rotation_axis(plane: DrawingPlane, camera: &ViewportCamera) -> Vec3 {
+    match plane {
+        DrawingPlane::FrontXZ => Vec3::Y,
+        DrawingPlane::TopXY => Vec3::Z,
+        DrawingPlane::SideYZ => Vec3::X,
+        DrawingPlane::View => -camera.forward(),
+    }
 }
 
 fn handle_viewport_input(
@@ -505,13 +575,8 @@ fn handle_viewport_input(
         if interaction.active_stroke.is_some() && !is_left {
             commit_active_stroke(studio, interaction);
         }
-        if interaction.select_moving && !is_left {
-            interaction.select_moving = false;
-            interaction.select_last_world = None;
-        }
-        if interaction.select_box_start.is_some() && !is_left {
-            interaction.select_box_start = None;
-            interaction.select_box_curr = None;
+        if (interaction.select_transforming || interaction.select_box_start.is_some()) && !is_left {
+            interaction.cancel_select_gesture();
         }
         return;
     };
@@ -521,19 +586,20 @@ fn handle_viewport_input(
     let w = rect.width().max(1.0);
     let h = rect.height().max(1.0);
 
-    let (camera, plane, layer_ctx, active_mat, frame) = {
+    let (camera, plane, layer_ctx, active_mat, frame, auto_key) = {
         let g = studio.read().unwrap();
         let gp = &g.project.grease_pencil;
+        let f = g.project.timeline.current_frame;
         (
             g.camera.clone(),
             gp.drawing_plane,
-            active_layer_context(gp),
+            active_layer_context(gp, f),
             gp.active_material,
-            g.project.timeline.current_frame,
+            f,
+            gp.auto_keyframe,
         )
     };
 
-    // Unproject directly onto the active layer's 3D plane and convert into local coordinates
     let world_pt = camera.unproject_to_plane(local_x, local_y, w, h, plane, layer_ctx.origin);
     let local_pt = world_pt.map(|wp| layer_ctx.inv_transform.transform_point3(wp));
 
@@ -615,7 +681,7 @@ fn handle_viewport_input(
                         if let Ok(drawing) = g
                             .project
                             .grease_pencil
-                            .drawing_for_edit(&layer_ctx.name, frame, false)
+                            .drawing_for_edit(&layer_ctx.name, frame, auto_key)
                         {
                             let removed = drawing.erase_sphere(lp, interaction.eraser_radius);
                             if removed > 0 {
@@ -651,7 +717,6 @@ fn handle_viewport_input(
                 if let Ok(mut g) = studio.write() {
                     let hit = hit_test_screen(&g.project.grease_pencil, &camera, frame, local_x, local_y, w, h);
                     if let Some((hit_layer, hit_idx)) = hit {
-                        // Deselect previous layer if switching layers without Shift
                         if !modifiers.shift && g.project.grease_pencil.active_layer != hit_layer {
                             let old_layer = g.project.grease_pencil.active_layer.clone();
                             if let Ok(old_d) = g.project.grease_pencil.drawing_for_edit(&old_layer, frame, false) {
@@ -672,7 +737,6 @@ fn handle_viewport_input(
                             } else if let Some(st) = drawing.strokes.get_mut(hit_idx) {
                                 st.selected = !st.selected;
                             }
-                            // Sync active material to the newly clicked stroke so Material tab reflects it
                             if let Some(st) = drawing.strokes.get(hit_idx) {
                                 if st.selected {
                                     g.project.grease_pencil.active_material = st.material_index;
@@ -681,7 +745,6 @@ fn handle_viewport_input(
                         }
                         g.notify_changed(None);
                     } else if !modifiers.shift {
-                        // Clicked empty canvas: deselect strokes on active layer
                         let cur = g.project.grease_pencil.active_layer.clone();
                         if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&cur, frame, false) {
                             for s in &mut drawing.strokes {
@@ -694,88 +757,188 @@ fn handle_viewport_input(
             } else if response.drag_started_by(egui::PointerButton::Primary) && !modifiers.alt {
                 interaction.hud_notice = None;
                 if let Ok(mut g) = studio.write() {
+                    let existing_pivot = selected_strokes_centroid(
+                        &g.project.grease_pencil,
+                        &g.project.grease_pencil.active_layer,
+                        frame,
+                    );
                     let hit = hit_test_screen(&g.project.grease_pencil, &camera, frame, local_x, local_y, w, h);
-                    if let Some((hit_layer, hit_idx)) = hit {
-                        let already_selected = g
-                            .project
-                            .grease_pencil
-                            .layer(&hit_layer)
-                            .ok()
-                            .and_then(|l| l.drawing_index_at(frame))
-                            .and_then(|di| g.project.grease_pencil.drawings.get(di))
-                            .and_then(|d| d.strokes.get(hit_idx))
-                            .map(|s| s.selected)
-                            .unwrap_or(false);
 
-                        if !already_selected {
-                            if !modifiers.shift && g.project.grease_pencil.active_layer != hit_layer {
-                                let old_layer = g.project.grease_pencil.active_layer.clone();
-                                if let Ok(old_d) = g.project.grease_pencil.drawing_for_edit(&old_layer, frame, false) {
-                                    for s in &mut old_d.strokes {
-                                        s.selected = false;
+                    // In Rotate/Scale mode with an active selection, dragging anywhere transforms the selection!
+                    let start_rotate_or_scale = interaction.select_mode != SelectTransformMode::Move
+                        && existing_pivot.is_some();
+
+                    if hit.is_some() || start_rotate_or_scale {
+                        if let Some((hit_layer, hit_idx)) = hit {
+                            if !start_rotate_or_scale {
+                                let already_selected = g
+                                    .project
+                                    .grease_pencil
+                                    .layer(&hit_layer)
+                                    .ok()
+                                    .and_then(|l| l.drawing_index_at(frame))
+                                    .and_then(|di| g.project.grease_pencil.drawings.get(di))
+                                    .and_then(|d| d.strokes.get(hit_idx))
+                                    .map(|s| s.selected)
+                                    .unwrap_or(false);
+
+                                if !already_selected {
+                                    if !modifiers.shift && g.project.grease_pencil.active_layer != hit_layer {
+                                        let old_layer = g.project.grease_pencil.active_layer.clone();
+                                        if let Ok(old_d) = g.project.grease_pencil.drawing_for_edit(&old_layer, frame, false) {
+                                            for s in &mut old_d.strokes {
+                                                s.selected = false;
+                                            }
+                                        }
                                     }
+                                    g.project.grease_pencil.active_layer = hit_layer.clone();
+                                    if let Ok(d) = g.project.grease_pencil.drawing_for_edit(&hit_layer, frame, false) {
+                                        if !modifiers.shift {
+                                            for s in &mut d.strokes {
+                                                s.selected = false;
+                                            }
+                                        }
+                                        if let Some(st) = d.strokes.get_mut(hit_idx) {
+                                            st.selected = true;
+                                            g.project.grease_pencil.active_material = st.material_index;
+                                        }
+                                    }
+                                } else {
+                                    g.project.grease_pencil.active_layer = hit_layer.clone();
                                 }
                             }
-                            g.project.grease_pencil.active_layer = hit_layer.clone();
-                            if let Ok(d) = g.project.grease_pencil.drawing_for_edit(&hit_layer, frame, false) {
-                                if !modifiers.shift {
-                                    for s in &mut d.strokes {
-                                        s.selected = false;
-                                    }
-                                }
-                                if let Some(st) = d.strokes.get_mut(hit_idx) {
-                                    st.selected = true;
-                                    g.project.grease_pencil.active_material = st.material_index;
-                                }
-                            }
-                        } else {
-                            g.project.grease_pencil.active_layer = hit_layer.clone();
                         }
 
-                        let new_ctx = active_layer_context(&g.project.grease_pencil);
+                        let active_l = g.project.grease_pencil.active_layer.clone();
+                        let new_ctx = active_layer_context(&g.project.grease_pencil, frame);
+                        let pivot_local = selected_strokes_centroid(&g.project.grease_pencil, &active_l, frame)
+                            .unwrap_or(Vec3::ZERO);
+                        let pivot_world = new_ctx.transform.transform_point3(pivot_local);
+                        let pivot_screen = camera
+                            .project_point(pivot_world, w, h)
+                            .map(|(sp, _, _)| Pos2::new(rect.min.x + sp.x, rect.min.y + sp.y));
+
                         let start_w = camera.unproject_to_plane(local_x, local_y, w, h, plane, new_ctx.origin);
-                        g.push_undo("Move selected strokes");
-                        interaction.select_moving = true;
+                        g.push_undo(format!("{} selected strokes", interaction.select_mode.label()));
+
+                        // Respect AutoKey: clone held drawing onto a new keyframe BEFORE mutating!
+                        if auto_key {
+                            let _ = g.project.grease_pencil.drawing_for_edit(&active_l, frame, true);
+                        }
+
+                        interaction.select_transforming = true;
                         interaction.select_last_world = start_w;
+                        interaction.select_pivot_local = pivot_local;
+                        interaction.select_pivot_screen = pivot_screen;
+                        if let Some(ps) = pivot_screen {
+                            let d = pos - ps;
+                            interaction.select_last_angle = d.y.atan2(d.x);
+                            interaction.select_last_dist = d.length().max(12.0);
+                        }
+                        interaction.select_accum_label = None;
                         interaction.select_box_start = None;
                         interaction.select_box_curr = None;
                         g.notify_changed(None);
                     } else {
-                        // Started dragging on empty canvas: begin marquee box selection!
-                        interaction.select_moving = false;
-                        interaction.select_last_world = None;
+                        // Started dragging on empty canvas in Move mode -> Marquee Box Select!
+                        interaction.cancel_select_gesture();
                         interaction.select_box_start = Some(pos);
                         interaction.select_box_curr = Some(pos);
                     }
                 }
             } else if response.dragged_by(egui::PointerButton::Primary) && !modifiers.alt {
-                if interaction.select_moving {
-                    if let (Some(curr_w), Some(last_w)) = (world_pt, interaction.select_last_world) {
-                        let delta_local = layer_ctx.inv_transform.transform_point3(curr_w)
-                            - layer_ctx.inv_transform.transform_point3(last_w);
-                        if delta_local.length_squared() > 1e-10 {
-                            if let Ok(mut g) = studio.write() {
-                                let cur = g.project.grease_pencil.active_layer.clone();
-                                if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&cur, frame, false) {
-                                    let xf = Mat4::from_translation(delta_local);
-                                    for s in &mut drawing.strokes {
-                                        if s.selected {
-                                            s.transform(xf);
+                if interaction.select_transforming {
+                    match interaction.select_mode {
+                        SelectTransformMode::Move => {
+                            if let (Some(curr_w), Some(last_w)) = (world_pt, interaction.select_last_world) {
+                                let delta_local = layer_ctx.inv_transform.transform_point3(curr_w)
+                                    - layer_ctx.inv_transform.transform_point3(last_w);
+                                if delta_local.length_squared() > 1e-10 {
+                                    if let Ok(mut g) = studio.write() {
+                                        let cur = g.project.grease_pencil.active_layer.clone();
+                                        if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&cur, frame, false) {
+                                            let xf = Mat4::from_translation(delta_local);
+                                            for s in &mut drawing.strokes {
+                                                if s.selected {
+                                                    s.transform(xf);
+                                                }
+                                            }
                                         }
+                                        g.notify_changed(None);
+                                    }
+                                    interaction.select_last_world = Some(curr_w);
+                                }
+                            }
+                        }
+                        SelectTransformMode::Rotate => {
+                            if let Some(ps) = interaction.select_pivot_screen {
+                                let d = pos - ps;
+                                if d.length() > 6.0 {
+                                    let ang = d.y.atan2(d.x);
+                                    let mut delta_ang = ang - interaction.select_last_angle;
+                                    if delta_ang > std::f32::consts::PI {
+                                        delta_ang -= std::f32::consts::TAU;
+                                    } else if delta_ang < -std::f32::consts::PI {
+                                        delta_ang += std::f32::consts::TAU;
+                                    }
+                                    if delta_ang.abs() > 1e-5 {
+                                        let axis = plane_rotation_axis(plane, &camera);
+                                        let pivot = interaction.select_pivot_local;
+                                        let xf = Mat4::from_translation(pivot)
+                                            * Mat4::from_quat(Quat::from_axis_angle(axis, delta_ang))
+                                            * Mat4::from_translation(-pivot);
+                                        if let Ok(mut g) = studio.write() {
+                                            let cur = g.project.grease_pencil.active_layer.clone();
+                                            if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&cur, frame, false) {
+                                                for s in &mut drawing.strokes {
+                                                    if s.selected {
+                                                        s.transform(xf);
+                                                    }
+                                                }
+                                            }
+                                            g.notify_changed(None);
+                                        }
+                                        interaction.select_last_angle = ang;
+                                        interaction.select_accum_label = Some(format!(
+                                            "Rotating ({:.1}°)",
+                                            delta_ang.to_degrees()
+                                        ));
                                     }
                                 }
-                                g.notify_changed(None);
                             }
-                            interaction.select_last_world = Some(curr_w);
+                        }
+                        SelectTransformMode::Scale => {
+                            if let Some(ps) = interaction.select_pivot_screen {
+                                let dist = (pos - ps).length().max(10.0);
+                                let ratio = (dist / interaction.select_last_dist.max(10.0)).clamp(0.5, 2.0);
+                                if (ratio - 1.0).abs() > 1e-4 {
+                                    let pivot = interaction.select_pivot_local;
+                                    let xf = Mat4::from_translation(pivot)
+                                        * Mat4::from_scale(Vec3::splat(ratio))
+                                        * Mat4::from_translation(-pivot);
+                                    if let Ok(mut g) = studio.write() {
+                                        let cur = g.project.grease_pencil.active_layer.clone();
+                                        if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&cur, frame, false) {
+                                            for s in &mut drawing.strokes {
+                                                if s.selected {
+                                                    s.transform(xf);
+                                                }
+                                            }
+                                        }
+                                        g.notify_changed(None);
+                                    }
+                                    interaction.select_last_dist = dist;
+                                    interaction.select_accum_label = Some(format!("Scaling ({:.0}%)", ratio * 100.0));
+                                }
+                            }
                         }
                     }
                 } else if interaction.select_box_start.is_some() {
                     interaction.select_box_curr = Some(pos);
                 }
             } else if response.drag_stopped_by(egui::PointerButton::Primary) {
-                if interaction.select_moving {
-                    interaction.select_moving = false;
-                    interaction.select_last_world = None;
+                if interaction.select_transforming {
+                    interaction.cancel_select_gesture();
                 } else if let (Some(b0), Some(b1)) = (interaction.select_box_start.take(), interaction.select_box_curr.take()) {
                     let box_rect = Rect::from_two_pos(b0, b1);
                     if let Ok(mut g) = studio.write() {
@@ -784,7 +947,7 @@ fn handle_viewport_input(
                             .project
                             .grease_pencil
                             .layer(&target_layer)
-                            .map(|l| l.local_transform())
+                            .map(|l| l.local_transform_at(frame))
                             .unwrap_or(Mat4::IDENTITY);
                         let mut any_hit = false;
                         if let Ok(drawing) = g.project.grease_pencil.drawing_for_edit(&target_layer, frame, false) {
@@ -808,7 +971,6 @@ fn handle_viewport_input(
                                 }
                             }
                         }
-                        // If active layer had no strokes inside the box, check top-most unlocked visible layer!
                         if !any_hit {
                             let candidates: Vec<(String, Mat4)> = {
                                 let mut ls = Vec::new();
@@ -816,7 +978,7 @@ fn handle_viewport_input(
                                 ls.into_iter()
                                     .rev()
                                     .filter(|(l, vis, _)| *vis && !l.locked && l.name != target_layer)
-                                    .map(|(l, _, _)| (l.name.clone(), l.local_transform()))
+                                    .map(|(l, _, _)| (l.name.clone(), l.local_transform_at(frame)))
                                     .collect()
                             };
                             for (lname, lxf) in candidates {
@@ -888,7 +1050,7 @@ fn draw_viewport_hud(
         if let Ok(layer) = gp.layer(&gp.active_layer) {
             if let Some(d_idx) = layer.drawing_index_at(f) {
                 if let Some(drawing) = gp.drawings.get(d_idx) {
-                    let xf = layer.local_transform();
+                    let xf = layer.local_transform_at(f);
                     let mut min_p = Vec2::splat(f32::INFINITY);
                     let mut max_p = Vec2::splat(f32::NEG_INFINITY);
                     let sel_col = Color32::from_rgb(255, 148, 36);
@@ -933,6 +1095,16 @@ fn draw_viewport_hud(
                                 sel_col,
                             );
                         }
+                        // Pivot crosshair at center of selection
+                        let c = bb.center();
+                        painter.line_segment(
+                            [Pos2::new(c.x - 6.0, c.y), Pos2::new(c.x + 6.0, c.y)],
+                            EguiStroke::new(1.2_f32, Color32::from_rgb(90, 235, 255)),
+                        );
+                        painter.line_segment(
+                            [Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 6.0)],
+                            EguiStroke::new(1.2_f32, Color32::from_rgb(90, 235, 255)),
+                        );
                     }
                 }
             }
@@ -952,6 +1124,17 @@ fn draw_viewport_hud(
         )
     };
 
+    // Draw pivot-to-pointer guide line during active Rotate or Scale gesture
+    if interaction.select_transforming && interaction.select_mode != SelectTransformMode::Move {
+        if let (Some(ps), Some(cur_pos)) = (interaction.select_pivot_screen, response.interact_pointer_pos()) {
+            painter.line_segment(
+                [ps, cur_pos],
+                EguiStroke::new(1.25_f32, Color32::from_rgb(90, 235, 255)),
+            );
+            painter.circle_filled(ps, 4.0, Color32::from_rgb(90, 235, 255));
+        }
+    }
+
     // 2. Draw marquee box-select rectangle while dragging
     if let (Some(b0), Some(b1)) = (interaction.select_box_start, interaction.select_box_curr) {
         let mrect = Rect::from_two_pos(b0, b1);
@@ -969,19 +1152,25 @@ fn draw_viewport_hud(
     }
 
     // 3. Top-left Blender-style HUD badge with high-contrast translucent pill
+    let mode_suffix = if interaction.tool == ActiveTool::Select {
+        format!(" [{}]", interaction.select_mode.label())
+    } else {
+        String::new()
+    };
     let sel_suffix = if sel_count > 0 {
         format!(" | {sel_count} selected")
     } else {
         String::new()
     };
     let hud_text = format!(
-        "({}) Layer: {} | Mat: {} | Frame {} | Plane: {:?} | Tool: {}{}",
+        "({}) Layer: {} | Mat: {} | Frame {} | Plane: {:?} | Tool: {}{}{}",
         if ortho { "Ortho" } else { "Persp" },
         layer_name,
         mat_name,
         frame,
         plane,
         interaction.tool.label(),
+        mode_suffix,
         sel_suffix
     );
     let galley = painter.layout_no_wrap(
@@ -1019,7 +1208,7 @@ fn draw_viewport_hud(
         painter.galley(Pos2::new(rect.min.x + 16.0, pill.max.y + 10.0), ngalley, Color32::WHITE);
     }
 
-    // 5. Draw brush/eraser ring cursor when hovering (skip ring for Select tool)
+    // 5. Draw brush/eraser ring cursor when hovering
     if response.hovered() && interaction.tool != ActiveTool::Select {
         if let Some(pos) = response.hover_pos() {
             let world_r = if interaction.tool == ActiveTool::Eraser {

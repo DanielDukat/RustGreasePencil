@@ -12,7 +12,8 @@ use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2}
 use glam::Vec3;
 use gp_core::{
     io, primitives, BuildMode, BuildTransition, CurveType, DrawingPlane, GpMaterial, GpModifier,
-    GpModifierKind, KeyframeType, LayerBlendMode, OnionSkinningMode, StrokeRenderMode,
+    GpModifierKind, KeyframeType, LayerBlendMode, LayerTransformKey, OnionSkinningMode,
+    StrokeRenderMode, TransformInterpolation,
 };
 use gp_mcp::SharedStudioState;
 use gp_render::{
@@ -20,7 +21,9 @@ use gp_render::{
     AnimationExportOptions, ViewportCamera,
 };
 
-use crate::viewport::{show_viewport, ActiveTool, ViewportInteraction};
+use crate::viewport::{
+    selected_strokes_centroid, show_viewport, ActiveTool, SelectTransformMode, ViewportInteraction,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -197,6 +200,48 @@ impl GreasePencilApp {
                 if let Ok(mut g) = self.studio.write() {
                     g.camera.orthographic = !g.camera.orthographic;
                 }
+            }
+            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::I) {
+                if let Ok(mut g) = self.studio.write() {
+                    let layer_name = g.project.grease_pencil.active_layer.clone();
+                    let frame = g.project.timeline.current_frame;
+                    if let Ok(l) = g.project.grease_pencil.layer(&layer_name) {
+                        let (t, r, s) = l.transform_at(frame);
+                        let interp = l
+                            .transform_keys
+                            .get(&frame)
+                            .map(|k| k.interpolation)
+                            .unwrap_or(TransformInterpolation::Smooth);
+                        g.push_undo(format!("Key transform {layer_name}@{frame}"));
+                        let _ = g.project.grease_pencil.insert_layer_transform_key(
+                            &layer_name,
+                            frame,
+                            LayerTransformKey {
+                                translation: t,
+                                rotation: r,
+                                scale: s,
+                                interpolation: interp,
+                            },
+                        );
+                        self.status_message = format!("Keyed transform on '{layer_name}' at frame {frame} (I)");
+                        g.notify_changed(None);
+                    }
+                }
+            }
+            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::G) {
+                self.interaction.tool = ActiveTool::Select;
+                self.interaction.select_mode = SelectTransformMode::Move;
+                self.status_message = "Select Mode: Move (G)".into();
+            }
+            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::R) {
+                self.interaction.tool = ActiveTool::Select;
+                self.interaction.select_mode = SelectTransformMode::Rotate;
+                self.status_message = "Select Mode: Rotate (R) — drag around selection".into();
+            }
+            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::S) {
+                self.interaction.tool = ActiveTool::Select;
+                self.interaction.select_mode = SelectTransformMode::Scale;
+                self.status_message = "Select Mode: Scale (S) — drag in/out from selection".into();
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::A) {
                 if let Ok(mut g) = self.studio.write() {
@@ -558,7 +603,13 @@ impl GreasePencilApp {
                     ui.label("Eraser Radius");
                     ui.add(egui::Slider::new(&mut self.interaction.eraser_radius, 0.03..=0.6));
                 } else if self.interaction.tool == ActiveTool::Select {
-                    ui.weak("Click: select stroke/fill\nDrag stroke: move\nDrag empty: box select\nShift: multi-select");
+                    ui.label(RichText::new("Transform Mode").small().strong());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.interaction.select_mode, SelectTransformMode::Move, "Move (G)");
+                        ui.selectable_value(&mut self.interaction.select_mode, SelectTransformMode::Rotate, "Rot (R)");
+                        ui.selectable_value(&mut self.interaction.select_mode, SelectTransformMode::Scale, "Scale (S)");
+                    });
+                    ui.weak("Click: select stroke/fill\nDrag: Move / Rotate / Scale\nDrag empty: box select\nI: key layer transform");
                     ui.add_space(4.0);
                     let (sel_count, active_layer, layer_names, active_mat_name) = {
                         let g = self.studio.read().unwrap();
@@ -604,6 +655,48 @@ impl GreasePencilApp {
                         }
                     });
                     if sel_count > 0 {
+                        // Quick precision Rotate / Scale / Flip steps on selected strokes (respecting AutoKey)
+                        let mut quick_xf: Option<(&str, glam::Mat4)> = None;
+                        ui.horizontal(|ui| {
+                            if ui.small_button("-15°").clicked() {
+                                quick_xf = Some(("Rotate -15°", glam::Mat4::from_rotation_y(-15.0_f32.to_radians())));
+                            }
+                            if ui.small_button("+15°").clicked() {
+                                quick_xf = Some(("Rotate +15°", glam::Mat4::from_rotation_y(15.0_f32.to_radians())));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.small_button("90%").clicked() {
+                                quick_xf = Some(("Scale 90%", glam::Mat4::from_scale(Vec3::splat(0.9))));
+                            }
+                            if ui.small_button("110%").clicked() {
+                                quick_xf = Some(("Scale 110%", glam::Mat4::from_scale(Vec3::splat(1.1))));
+                            }
+                            if ui.small_button("FlipH").clicked() {
+                                quick_xf = Some(("Flip Horizontal", glam::Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0))));
+                            }
+                        });
+                        if let Some((lbl, local_xf)) = quick_xf {
+                            if let Ok(mut g) = self.studio.write() {
+                                let f = g.project.timeline.current_frame;
+                                let auto_k = g.project.grease_pencil.auto_keyframe;
+                                if let Some(pivot) = selected_strokes_centroid(&g.project.grease_pencil, &active_layer, f) {
+                                    g.push_undo(lbl);
+                                    let mat = glam::Mat4::from_translation(pivot)
+                                        * local_xf
+                                        * glam::Mat4::from_translation(-pivot);
+                                    if let Ok(d) = g.project.grease_pencil.drawing_for_edit(&active_layer, f, auto_k) {
+                                        for s in &mut d.strokes {
+                                            if s.selected {
+                                                s.transform(mat);
+                                            }
+                                        }
+                                    }
+                                    self.status_message = format!("{lbl} on {sel_count} stroke(s)");
+                                    g.notify_changed(None);
+                                }
+                            }
+                        }
                         if ui
                             .button(format!("Assign '{}'", active_mat_name))
                             .on_hover_text("Assign the active material to all selected strokes")
@@ -991,8 +1084,20 @@ impl GreasePencilApp {
                 }
             });
 
+            let cur_f = g.project.timeline.current_frame;
+            let auto_key = g.project.grease_pencil.auto_keyframe;
             if let Ok(l) = g.project.grease_pencil.layer_mut(&active_now) {
                 let key_count = l.keyframe_numbers().len();
+                let xform_key_count = l.transform_keys.len();
+                let has_key_here = l.transform_keys.contains_key(&cur_f);
+                let (mut loc, mut rot, mut scl) = l.transform_at(cur_f);
+                let mut interp = l
+                    .transform_keys
+                    .get(&cur_f)
+                    .map(|k| k.interpolation)
+                    .or_else(|| l.transform_keys.range(..=cur_f).next_back().map(|(_, k)| k.interpolation))
+                    .unwrap_or(TransformInterpolation::Smooth);
+
                 ui.horizontal(|ui| {
                     ui.label("Opacity");
                     if ui.add(egui::Slider::new(&mut l.opacity, 0.0..=1.0)).changed() {
@@ -1003,7 +1108,7 @@ impl GreasePencilApp {
                     if ui.checkbox(&mut l.use_onion_skinning, "Onion Skin").changed() {
                         changed = true;
                     }
-                    ui.weak(format!("{key_count} keyframe(s)"));
+                    ui.weak(format!("{key_count} draw / {xform_key_count} xform keys"));
                 });
                 ui.horizontal(|ui| {
                     ui.label("Blend");
@@ -1023,16 +1128,116 @@ impl GreasePencilApp {
                         changed = true;
                     }
                 });
+
+                ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("Depth Y");
-                    if ui.add(egui::DragValue::new(&mut l.translation[1]).speed(0.05)).changed() {
+                    ui.label(RichText::new("Layer Transform").strong());
+                    let key_btn = egui::Button::new(
+                        RichText::new(if has_key_here { "◆ Keyed (I)" } else { "◇ Key (I)" })
+                            .small()
+                            .color(if has_key_here {
+                                Color32::from_rgb(70, 235, 255)
+                            } else {
+                                Color32::from_rgb(230, 234, 240)
+                            }),
+                    );
+                    if ui.add(key_btn).on_hover_text("Insert or update Layer Transform keyframe at current frame (Shortcut: I)").clicked() {
+                        l.translation = loc;
+                        l.rotation = rot;
+                        l.scale = scl;
+                        l.transform_keys.insert(
+                            cur_f,
+                            LayerTransformKey {
+                                translation: loc,
+                                rotation: rot,
+                                scale: scl,
+                                interpolation: interp,
+                            },
+                        );
+                        self.status_message = format!("Keyed transform on '{active_now}' at frame {cur_f}");
                         changed = true;
                     }
-                    if ui.small_button("Reset 0").clicked() {
-                        l.translation = [0.0, 0.0, 0.0];
+                    if has_key_here && ui.small_button("Del").on_hover_text("Delete transform keyframe at current frame").clicked() {
+                        l.transform_keys.remove(&cur_f);
+                        self.status_message = format!("Removed transform key on '{active_now}' at frame {cur_f}");
                         changed = true;
                     }
                 });
+
+                let mut xform_edited = false;
+                ui.horizontal(|ui| {
+                    ui.label("Loc");
+                    if ui.add(egui::DragValue::new(&mut loc[0]).speed(0.05).prefix("X:")).changed() {
+                        xform_edited = true;
+                    }
+                    if ui.add(egui::DragValue::new(&mut loc[1]).speed(0.05).prefix("Y:")).changed() {
+                        xform_edited = true;
+                    }
+                    if ui.add(egui::DragValue::new(&mut loc[2]).speed(0.05).prefix("Z:")).changed() {
+                        xform_edited = true;
+                    }
+                });
+                let mut rot_y_deg = rot[1].to_degrees();
+                ui.horizontal(|ui| {
+                    ui.label("Rot");
+                    if ui.add(egui::DragValue::new(&mut rot_y_deg).speed(1.0).suffix("°")).changed() {
+                        rot[1] = rot_y_deg.to_radians();
+                        xform_edited = true;
+                    }
+                    ui.label("Scale");
+                    if ui.add(egui::DragValue::new(&mut scl[0]).speed(0.02).prefix("X:")).changed() {
+                        xform_edited = true;
+                    }
+                    if ui.add(egui::DragValue::new(&mut scl[2]).speed(0.02).prefix("Z:")).changed() {
+                        xform_edited = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Tween");
+                    let prev_interp = interp;
+                    egui::ComboBox::from_id_salt(format!("interp_{active_now}"))
+                        .selected_text(format!("{interp:?}"))
+                        .width(72.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut interp, TransformInterpolation::Smooth, "Smooth");
+                            ui.selectable_value(&mut interp, TransformInterpolation::Linear, "Linear");
+                            ui.selectable_value(&mut interp, TransformInterpolation::Step, "Step");
+                        });
+                    if interp != prev_interp {
+                        if let Some(k) = l.transform_keys.get_mut(&cur_f) {
+                            k.interpolation = interp;
+                            changed = true;
+                        } else if let Some((_, k)) = l.transform_keys.range_mut(..=cur_f).next_back() {
+                            k.interpolation = interp;
+                            changed = true;
+                        }
+                    }
+                    if ui.small_button("Reset").clicked() {
+                        loc = [0.0, 0.0, 0.0];
+                        rot = [0.0, 0.0, 0.0];
+                        scl = [1.0, 1.0, 1.0];
+                        xform_edited = true;
+                    }
+                });
+
+                if xform_edited {
+                    l.translation = loc;
+                    l.rotation = rot;
+                    l.scale = scl;
+                    // Auto-key transform if AutoKey is enabled or this layer already uses transform keyframes!
+                    if auto_key || !l.transform_keys.is_empty() {
+                        l.transform_keys.insert(
+                            cur_f,
+                            LayerTransformKey {
+                                translation: loc,
+                                rotation: rot,
+                                scale: scl,
+                                interpolation: interp,
+                            },
+                        );
+                    }
+                    changed = true;
+                }
             }
         }
 
@@ -1538,6 +1743,29 @@ impl GreasePencilApp {
                         g.push_undo("Delete keyframe");
                         let _ = g.project.grease_pencil.remove_frame(&active, cur);
                     }
+                    if ui.button("◆ Key Xform (I)").on_hover_text("Insert interpolated Layer Transform keyframe at current frame").clicked() {
+                        if let Ok(l) = g.project.grease_pencil.layer(&active) {
+                            let (t, r, s) = l.transform_at(cur);
+                            let interp = l
+                                .transform_keys
+                                .get(&cur)
+                                .map(|k| k.interpolation)
+                                .unwrap_or(TransformInterpolation::Smooth);
+                            g.push_undo(format!("Key transform {active}@{cur}"));
+                            let _ = g.project.grease_pencil.insert_layer_transform_key(
+                                &active,
+                                cur,
+                                LayerTransformKey {
+                                    translation: t,
+                                    rotation: r,
+                                    scale: s,
+                                    interpolation: interp,
+                                },
+                            );
+                            self.status_message = format!("Keyed transform on '{active}' at frame {cur}");
+                            g.notify_changed(None);
+                        }
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.small(&self.status_message);
@@ -1545,13 +1773,13 @@ impl GreasePencilApp {
                 });
                 ui.separator();
 
-                // Visual Grease Pencil Dope Sheet
+                // Visual Grease Pencil Dope Sheet (drawing keys = orange/gold, transform keys = cyan)
                 let (frame_start, frame_end, mut current_frame, rows) = {
                     let g = self.studio.read().unwrap();
                     let tl = &g.project.timeline;
                     let mut collected = Vec::new();
                     g.project.grease_pencil.root_group.collect_layers(true, true, &mut collected);
-                    let rows: Vec<(String, Vec<(i32, KeyframeType, bool)>)> = collected
+                    let rows: Vec<(String, Vec<(i32, KeyframeType, bool)>, Vec<i32>)> = collected
                         .into_iter()
                         .rev()
                         .map(|(l, _, _)| {
@@ -1560,7 +1788,8 @@ impl GreasePencilApp {
                                 .iter()
                                 .map(|(&k, f)| (k, f.keyframe_type, f.is_end()))
                                 .collect();
-                            (l.name.clone(), keys)
+                            let xform_keys = l.transform_keyframe_numbers();
+                            (l.name.clone(), keys, xform_keys)
                         })
                         .collect();
                     (tl.frame_start, tl.frame_end.max(tl.frame_start + 1), tl.current_frame, rows)
@@ -1613,9 +1842,9 @@ impl GreasePencilApp {
                     f += step;
                 }
 
-                // Layer rows & keyframe diamonds
+                // Layer rows & keyframe diamonds (drawing keys + cyan transform keys)
                 let row_h = 20.0;
-                for (r_idx, (layer_name, keys)) in rows.iter().enumerate() {
+                for (r_idx, (layer_name, keys, xform_keys)) in rows.iter().enumerate() {
                     let y0 = rect.min.y + header_h + r_idx as f32 * row_h;
                     if y0 > rect.max.y {
                         break;
@@ -1661,6 +1890,27 @@ impl GreasePencilApp {
                                 Stroke::new(1.0_f32, Color32::from_rgb(20, 22, 26)),
                             ));
                         }
+                    }
+
+                    // Cyan transform keyframe diamonds
+                    for &xf_kf in xform_keys {
+                        if xf_kf < frame_start || xf_kf > frame_end {
+                            continue;
+                        }
+                        let x = frame_to_x(xf_kf);
+                        let cy = y0 + row_h * 0.5;
+                        let r = 3.8;
+                        let diamond = vec![
+                            Pos2::new(x, cy - r),
+                            Pos2::new(x + r, cy),
+                            Pos2::new(x, cy + r),
+                            Pos2::new(x - r, cy),
+                        ];
+                        painter.add(egui::Shape::convex_polygon(
+                            diamond,
+                            Color32::from_rgb(56, 224, 255),
+                            Stroke::new(1.0_f32, Color32::from_rgb(16, 28, 36)),
+                        ));
                     }
                 }
 
